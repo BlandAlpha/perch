@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+.production/
+.DS_Store
+accounts.sql
