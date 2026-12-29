@@ -2005,6 +2005,12 @@
     flex-direction: column;
   }
 
+  [data-sheet-error]:not(:empty) {
+    color: var(--status-danger);
+    font-size: var(--text-sm);
+    margin-block: var(--sp-2);
+  }
+
   .sheet-form textarea {
     width: 100%;
     min-height: 84px;

@@ -2486,10 +2486,14 @@ async function act(action, el, fields = {}) {
       toast("资料已保存");
     }
     await refresh();
+    return true;
   } catch (e) {
     if (el && origHtml !== null) el.innerHTML = origHtml;
-    toast(e.message);
+    const feedback = el?.form?.querySelector("[data-sheet-error]");
+    if (feedback) feedback.textContent = e.message;
+    else toast(e.message);
     if (isOptimistic) await refresh();
+    return false;
   } finally {
     if (el) {
       el.disabled = false;
@@ -2589,6 +2593,7 @@ function openComposeSheet({
       <form id="compose-sheet-form" class="sheet-form ac-anchor" data-action="${esc(action)}" ${postId ? `data-post-id="${postId}"` : ""} ${version != null ? `data-post-version="${version}"` : post ? `data-post-version="${post.version}"` : ""} ${taskId ? `data-task-id="${taskId}"` : ""} ${decision ? `data-decision="${esc(decision)}"` : ""}>
         ${parentId ? `<input type="hidden" name="parent_id" value="${parentId}">` : ""}
         <textarea required maxlength="4000" name="${isDecide ? "note" : "body"}" placeholder="${esc(placeholder)}" aria-labelledby="compose-sheet-label"></textarea>
+        <div role="alert" data-sheet-error></div>
         <div class="sheet-foot">
           <span class="sheet-mode-label" id="compose-sheet-label">${esc(modeLabel)}</span>
           <div class="sheet-foot-actions">
@@ -2814,7 +2819,7 @@ app.addEventListener("submit", async (e) => {
     }
     return;
   }
-  const action = f.id || f.dataset.action;
+  const action = f.dataset.action || f.id;
   const fields = Object.fromEntries(new FormData(f));
   if (f.dataset.postId) {
     fields.id = +f.dataset.postId;
@@ -2827,8 +2832,10 @@ app.addEventListener("submit", async (e) => {
   const submitBtn =
     f.querySelector('button[type="submit"], button.primary') ||
     f.querySelector("button");
-  await act(action, submitBtn, fields);
-  if (fromSheet && $("#compose-sheet")?.open) {
+  if (submitBtn?.disabled) return;
+  if (fromSheet) f.querySelector("[data-sheet-error]").textContent = "";
+  const succeeded = await act(action, submitBtn, fields);
+  if (succeeded && fromSheet && f.isConnected && $("#compose-sheet")?.open) {
     closeComposeSheet();
     if (action === "reply" && fields.id && !route().startsWith("post/")) {
       const targetId = fields.id;
