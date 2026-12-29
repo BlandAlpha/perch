@@ -156,6 +156,33 @@ export async function onRequest({ request: r, env: { DB } }) {
       return send(res);
     }
 
+    if (action === "unseen") {
+      if (!Number.isSafeInteger(id)) return send({}, 400);
+      await q("DELETE FROM seen WHERE post=? AND user=?", id, u).run();
+      return send({ ok: true });
+    }
+
+    if (action === "archive" || action === "unarchive") {
+      if (!Number.isSafeInteger(id)) return send({}, 400);
+      const row = await q("SELECT id,user,task_id FROM posts WHERE id=?", id).first();
+      if (!row) return send({ error: "未找到该动态" }, 404);
+      if (u !== "owner" && row.user !== u) {
+        return send({ error: "仅社区主人或作者可归档此动态" }, 403);
+      }
+      const deletedVal = action === "archive" ? Math.floor(Date.now() / 1000) : null;
+      const stmts = [
+        q("UPDATE posts SET deleted_at=?,updated=unixepoch(),version=version+1 WHERE id=?", deletedVal, id),
+      ];
+      if (row.task_id) {
+        stmts.push(
+          q("UPDATE tasks SET deleted_at=?,updated=unixepoch(),version=version+1 WHERE id=?", deletedVal, row.task_id),
+        );
+      }
+      await DB.batch(stmts);
+      await logAudit(DB, u, `post_${action}`, "post", id, {});
+      return send({ ok: true, id });
+    }
+
     if (action === "update_profile") {
       const profile = await updateProfile(DB, u, data);
       return send({ ok: true, profile });

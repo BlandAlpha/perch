@@ -16,6 +16,8 @@ let tokenTarget = "dot"; // existing AI handle or "__new__"
 let latestCreatedToken = null; // shown once right after creation
 let density = localStorage.getItem("perch-density") === "compact" ? "compact" : "social";
 let theme = localStorage.getItem("perch-theme") || "auto";
+const enableLoginStagePreview = false;
+let loginStage = enableLoginStagePreview && localStorage.getItem("perch-login-stage") === "noir" ? "noir" : "blueprint";
 let toastTimer = null;
 let ticket = 0;
 const autoSeenSent = new Set();
@@ -40,6 +42,15 @@ const ac = {
   end: 0,
   items: [],
   index: 0,
+  picking: false,
+  pickTimer: null,
+};
+
+const navState = {
+  lastRoute: null,
+  stack: [],
+  scrollByRoute: new Map(),
+  pendingDirection: null,
 };
 
 const DEFAULT_MEMBERS = ["owner", "dot", "muse"];
@@ -141,6 +152,8 @@ const PHOSPHOR = {
   upload: '<path d="M228,144v64a12,12,0,0,1-12,12H40a12,12,0,0,1-12-12V144a12,12,0,0,1,24,0v52H204V144a12,12,0,0,1,24,0ZM96.49,80.49,116,61v83a12,12,0,0,0,24,0V61l19.51,19.52a12,12,0,1,0,17-17l-40-40a12,12,0,0,0-17,0l-40,40a12,12,0,1,0,17,17Z"/>',
   key: '<path d="M196,76a16,16,0,1,1-16-16A16,16,0,0,1,196,76Zm48,22.74A84.3,84.3,0,0,1,160.11,180H160a83.52,83.52,0,0,1-23.65-3.38l-7.86,7.87A12,12,0,0,1,120,188H108v12a12,12,0,0,1-12,12H84v12a12,12,0,0,1-12,12H40a20,20,0,0,1-20-20V187.31a19.86,19.86,0,0,1,5.86-14.14l53.52-53.52A84,84,0,1,1,244,98.74ZM202.43,53.57A59.48,59.48,0,0,0,158,36c-32,1-58,27.89-58,59.89a59.69,59.69,0,0,0,4.2,22.19,12,12,0,0,1-2.55,13.21L44,189v23H60V200a12,12,0,0,1,12-12H84V176a12,12,0,0,1,12-12h19l9.65-9.65a12,12,0,0,1,13.22-2.55A59.58,59.58,0,0,0,160,156h.08c32,0,58.87-26.07,59.89-58A59.55,59.55,0,0,0,202.43,53.57Z"/>',
   trash: '<path d="M216,48H180V36A28,28,0,0,0,152,8H104A28,28,0,0,0,76,36V48H40a12,12,0,0,0,0,24h4V208a20,20,0,0,0,20,20H192a20,20,0,0,0,20-20V72h4a12,12,0,0,0,0-24ZM100,36a4,4,0,0,1,4-4h48a4,4,0,0,1,4,4V48H100Zm88,168H68V72H188ZM116,104v64a12,12,0,0,1-24,0V104a12,12,0,0,1,24,0Zm48,0v64a12,12,0,0,1-24,0V104a12,12,0,0,1,24,0Z"/>',
+  archive: '<path d="M224,44H32A20,20,0,0,0,12,64V88a20,20,0,0,0,16,19.6V192a20,20,0,0,0,20,20H208a20,20,0,0,0,20-20V107.6A20,20,0,0,0,244,88V64A20,20,0,0,0,224,44Zm-4,24V84H36V68ZM204,188H52V108H204Zm-44-48a12,12,0,0,1-12,12H108a12,12,0,0,1,0-24h40A12,12,0,0,1,160,140Z"/>',
+  "more-horizontal": '<path d="M144,128a16,16,0,1,1-16-16A16,16,0,0,1,144,128ZM60,112a16,16,0,1,0,16,16A16,16,0,0,0,60,112Zm136,0a16,16,0,1,0,16,16A16,16,0,0,0,196,112Z"/>',
   check: '<path d="M232.49,80.49l-128,128a12,12,0,0,1-17,0l-56-56a12,12,0,1,1,17-17L96,183,215.51,63.51a12,12,0,0,1,17,17Z"/>',
 };
 
@@ -155,32 +168,99 @@ const perchMarkHtml = (size = 28, extraClass = "") =>
 
 const BRAND_HTML = `<span class="brand">${perchMarkHtml(28)}Perch</span>`;
 
-// Shared PerchMotion controller (respects prefers-reduced-motion & tab visibility)
+/* Shared PerchMotion controller (respects prefers-reduced-motion & tab visibility) */
 const brandMotion = {
   model: null,
   raf: 0,
   last: 0,
   inFlight: 0,
   hovering: false,
+  loginPulse: false,
   booting: false,
 };
 
+const REDUCED_MOTION_MQ = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+const prefersReducedMotion = () => Boolean(REDUCED_MOTION_MQ?.matches);
+
+function hasActiveAgentWork() {
+  if (!state) return false;
+  if (state.tasks?.some((t) => t.status === "in_progress" && t.owner && t.owner !== "owner")) {
+    return true;
+  }
+  return Boolean(
+    state.posts?.some((p) => {
+      if (p.task_id) return false;
+      return p.owner && p.owner !== "owner" && !p.result;
+    }),
+  );
+}
+
+function getBrandMotionState() {
+  if (brandMotion.booting || brandMotion.inFlight > 0) return "loading";
+  if (brandMotion.hovering || brandMotion.loginPulse || hasActiveAgentWork()) return "working";
+  return "idle";
+}
+
+function updateBrandStatusUI(mode) {
+  const label =
+    mode === "loading"
+      ? "同步中"
+      : mode === "working"
+        ? hasActiveAgentWork()
+          ? "伙伴处理中"
+          : "运行中"
+        : "空闲";
+  $$(".brand").forEach((el) => {
+    el.setAttribute("title", `Perch · ${label}`);
+  });
+  const railStatus = $("#brand-live-status");
+  if (railStatus) {
+    const show = mode === "loading" || (mode === "working" && hasActiveAgentWork());
+    railStatus.hidden = !show;
+    railStatus.textContent = mode === "loading" ? "同步中" : "伙伴处理中";
+    railStatus.classList.toggle("is-working", mode === "working" && hasActiveAgentWork());
+  }
+}
+
+let login3D = null;
+
+function destroyLogin3D() {
+  if (login3D) {
+    login3D.destroy();
+    login3D = null;
+  }
+}
+
+async function mountLogin3DHero() {
+  destroyLogin3D();
+  if (!window.matchMedia?.("(min-width: 840px)")?.matches) return;
+  const stage = $("#login-3d-stage");
+  if (!stage) return;
+  try {
+    const mod = await import("/perch3d.js");
+    if (!stage.isConnected) return;
+    login3D = mod.mountPerch3D(stage);
+    login3D?.setMode(getBrandMotionState());
+  } catch {
+    // Keep crisp SVG silhouette fallback
+  }
+}
+
 function syncBrandMotionTarget() {
+  const next = getBrandMotionState();
+  updateBrandStatusUI(next);
+  login3D?.setMode(next);
   if (!brandMotion.model) return;
-  const next = brandMotion.booting || brandMotion.inFlight > 0
-    ? "loading"
-    : brandMotion.hovering
-      ? "working"
-      : "idle";
   if (brandMotion.model.target !== next) {
     brandMotion.model.set(next);
   }
 }
 
 function startBrandMotion() {
+  updateBrandStatusUI(getBrandMotionState());
   if (brandMotion.raf) return;
   if (typeof globalThis.PerchMotion !== "function") return;
-  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+  if (prefersReducedMotion()) return;
   if (!brandMotion.model) brandMotion.model = new globalThis.PerchMotion();
   syncBrandMotionTarget();
   brandMotion.last = performance.now();
@@ -261,6 +341,10 @@ function applyTheme(next) {
   theme = next;
   if (next === "auto") localStorage.removeItem("perch-theme");
   else localStorage.setItem("perch-theme", next);
+  displayTheme(next);
+}
+
+function displayTheme(next) {
   document.documentElement.dataset.theme = next;
   const lightMeta = $('meta[name="theme-color"][media*="light"]');
   const darkMeta = $('meta[name="theme-color"][media*="dark"]');
@@ -271,13 +355,31 @@ function applyTheme(next) {
 }
 applyTheme(theme);
 
-function toast(msg) {
-  toastEl.textContent = msg;
+let toastActionHandler = null;
+
+function toast(msg, actionOpt = null) {
+  toastActionHandler = actionOpt?.onClick || null;
+  if (actionOpt?.label && toastActionHandler) {
+    toastEl.innerHTML = `<span>${esc(msg)}</span><button type="button" class="toast-action" id="toast-action-btn">${esc(actionOpt.label)}</button>`;
+  } else {
+    toastEl.textContent = msg;
+  }
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastEl.textContent = "";
-  }, 3600);
+    toastActionHandler = null;
+  }, actionOpt ? 5200 : 3600);
 }
+
+toastEl.addEventListener("click", (e) => {
+  if (e.target.closest("#toast-action-btn") && toastActionHandler) {
+    const fn = toastActionHandler;
+    toastActionHandler = null;
+    clearTimeout(toastTimer);
+    toastEl.textContent = "";
+    fn();
+  }
+});
 
 function avatarHtml(u, sizeClass = "") {
   const p = profileOf(u);
@@ -341,10 +443,13 @@ function autoSize(ta) {
 }
 
 function isUserEditing() {
-  if ($("#avatar-crop-dialog")?.open) return true;
+  if ($("#avatar-crop-dialog")?.open || $("#compose-sheet")?.open) return true;
+  const moreMenu = $("#post-more-menu");
+  if (moreMenu && (moreMenu.matches?.(":popover-open") || moreMenu.classList.contains("is-open"))) {
+    return true;
+  }
   const el = document.activeElement;
   if (el && el.matches("textarea, input:not([type=search])")) return true;
-  if ($$(".editor textarea, .detail-reply-box textarea").some((t) => t.value.trim())) return true;
   const postBody = $("#post textarea");
   return Boolean(postBody?.value.trim());
 }
@@ -458,13 +563,96 @@ function getTopicStats() {
   return [...counts.entries()].sort((a, b) => b[1] - a[1]);
 }
 
+let acMirror = null;
+
+function getTextareaCaretCoords(ta, pos) {
+  if (!acMirror) {
+    acMirror = document.createElement("div");
+    acMirror.setAttribute("aria-hidden", "true");
+    acMirror.style.cssText =
+      "position:fixed;top:-9999px;left:-9999px;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;word-wrap:break-word;";
+    document.body.appendChild(acMirror);
+  }
+  const cs = getComputedStyle(ta);
+  const props = [
+    "boxSizing",
+    "width",
+    "fontFamily",
+    "fontSize",
+    "fontWeight",
+    "fontStyle",
+    "letterSpacing",
+    "textTransform",
+    "textIndent",
+    "lineHeight",
+    "paddingTop",
+    "paddingRight",
+    "paddingBottom",
+    "paddingLeft",
+    "borderTopWidth",
+    "borderRightWidth",
+    "borderBottomWidth",
+    "borderLeftWidth",
+    "tabSize",
+  ];
+  for (const p of props) acMirror.style[p] = cs[p];
+  acMirror.textContent = ta.value.slice(0, pos);
+  const marker = document.createElement("span");
+  marker.textContent = "\u200b";
+  acMirror.appendChild(marker);
+  const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.5 || 24;
+  return {
+    left: marker.offsetLeft - ta.scrollLeft,
+    top: marker.offsetTop - ta.scrollTop,
+    lineHeight: lh,
+  };
+}
+
+function positionAutocompleteMenu() {
+  if (!ac.ta || !ac.menu) return;
+  const anchor = ac.menu.parentElement;
+  if (!anchor) return;
+  const anchorRect = anchor.getBoundingClientRect();
+  const taRect = ac.ta.getBoundingClientRect();
+  const caret = getTextareaCaretCoords(ac.ta, ac.start);
+
+  const menuW = Math.min(264, Math.max(200, window.innerWidth - 24));
+  ac.menu.style.width = `${menuW}px`;
+  const menuH = ac.menu.offsetHeight || Math.min(224, ac.items.length * 42 + 10);
+
+  const caretRelX = taRect.left - anchorRect.left + caret.left;
+  const caretRelY = taRect.top - anchorRect.top + caret.top;
+
+  const minLeft = 12 - anchorRect.left;
+  const maxLeft = Math.max(minLeft, window.innerWidth - 12 - menuW - anchorRect.left);
+  const clampedLeft = Math.round(Math.min(maxLeft, Math.max(minLeft, caretRelX)));
+
+  const viewportH = window.visualViewport?.height ?? window.innerHeight;
+  const viewportTop = window.visualViewport?.offsetTop ?? 0;
+  const caretScreenTop = taRect.top + caret.top;
+  const caretScreenBottom = caretScreenTop + caret.lineHeight;
+  const spaceBelow = viewportTop + viewportH - caretScreenBottom;
+  const spaceAbove = caretScreenTop - viewportTop;
+  const placeAbove = spaceBelow < menuH + 16 && spaceAbove > spaceBelow;
+
+  const topPx = placeAbove
+    ? Math.round(caretRelY - menuH - 6)
+    : Math.round(caretRelY + caret.lineHeight + 6);
+
+  ac.menu.style.left = `${clampedLeft}px`;
+  ac.menu.style.top = `${topPx}px`;
+  ac.menu.classList.toggle("is-above", placeAbove);
+}
+
 function closeAutocomplete() {
   if (ac.menu) ac.menu.remove();
+  clearTimeout(ac.pickTimer);
   ac.ta = null;
   ac.menu = null;
   ac.trigger = null;
   ac.items = [];
   ac.index = 0;
+  ac.picking = false;
 }
 
 function applyAutocomplete(item) {
@@ -507,9 +695,7 @@ function renderAutocomplete() {
       </button>`,
     )
     .join("");
-  const rect = anchor.getBoundingClientRect();
-  const spaceBelow = window.innerHeight - rect.bottom;
-  ac.menu.classList.toggle("is-above", spaceBelow < 220 && rect.top > spaceBelow);
+  positionAutocompleteMenu();
 }
 
 function updateAutocomplete(ta) {
@@ -644,23 +830,29 @@ async function api(action, fields = {}) {
 
 function renderBootSkeleton() {
   if (state || mountedUser) return;
+  destroyLogin3D();
   brandMotion.booting = true;
   syncBrandMotionTarget();
   const row = `<div class="skel-card"><div class="skel-avatar"></div><div class="skel-lines"><div class="skel-line is-short"></div><div class="skel-line is-full"></div><div class="skel-line is-med"></div></div></div>`;
-  app.innerHTML = `<main class="boot-stage" aria-busy="true" aria-label="正在加载">${`<div class="boot-head">${BRAND_HTML}</div>`}${row}${row}${row}</main>`;
+  app.innerHTML = `<main class="boot-stage" aria-busy="true" aria-label="正在加载"><div class="boot-head">${perchMarkHtml(40, "is-boot")}<span class="brand-wordmark">Perch</span><span class="boot-status">正在连接社区</span></div>${row}${row}${row}</main>`;
   startBrandMotion();
 }
 
 function renderBootError(msg) {
+  destroyLogin3D();
   brandMotion.booting = false;
   syncBrandMotionTarget();
-  app.innerHTML = `<main class="login-stage">
-    <div class="login-card">
-      <div class="login-brand">${perchMarkHtml(40, "is-hero")}<span class="brand-wordmark">Perch</span></div>
-      <h1 class="login-title">连接中断</h1>
-      <p class="login-sub">${esc(msg || "无法连接到服务器，请检查网络后重试。")}</p>
-      <div class="login-form">
-        <button type="button" class="primary login-submit" id="boot-retry">${icon("rotate-ccw", 15)}<span>重新加载</span></button>
+  app.innerHTML = `<main class="login-stage is-single">
+    <div class="login-panel">
+      <div class="login-shell">
+        <div class="login-hero">
+          <div class="login-mark-wrap">${perchMarkHtml(56, "is-hero")}</div>
+          <h1 class="login-wordmark">连接中断</h1>
+          <p class="login-tagline">${esc(msg || "无法连接到服务器，请检查网络后重试。")}</p>
+        </div>
+        <div class="login-form">
+          <button type="button" class="primary login-submit" id="boot-retry">${icon("rotate-ccw", 15)}<span>重新加载</span></button>
+        </div>
       </div>
     </div>
   </main>`;
@@ -668,22 +860,50 @@ function renderBootError(msg) {
 }
 
 function renderLogin(errorMsg = "") {
+  destroyLogin3D();
+  displayTheme("light");
   brandMotion.booting = false;
+  brandMotion.loginPulse = false;
   syncBrandMotionTarget();
   app.innerHTML = `<main class="login-stage">
-    <div class="login-card">
-      <div class="login-brand">${perchMarkHtml(40, "is-hero")}<span class="brand-wordmark">Perch</span></div>
-      <h1 class="login-title">登录 Perch</h1>
-      <p class="login-sub">私人动态社区</p>
-      <form id="login" class="login-form">
-        ${errorMsg ? `<div class="login-error" role="alert">${esc(errorMsg)}</div>` : ""}
-        <label class="field">用户名<input required name="user" autocomplete="username" autofocus></label>
-        <label class="field">密码<input required name="password" type="password" autocomplete="current-password"></label>
-        <button class="primary login-submit" type="submit">继续 ${icon("arrow-up-right", 15)}</button>
-      </form>
-    </div>
+    <section class="login-visual" data-stage="${loginStage}">
+      <div class="login-3d-stage" id="login-3d-stage" data-stage="${loginStage}" aria-hidden="true">
+        ${perchMarkHtml(320, "login-3d-fallback")}
+      </div>
+      ${enableLoginStagePreview ? `<div class="login-stage-switch" role="radiogroup" aria-label="品牌舞台风格预览">
+        <button type="button" role="radio" aria-checked="${loginStage === "blueprint"}" class="login-stage-pill${loginStage === "blueprint" ? " is-active" : ""}" data-login-stage="blueprint">浅调蓝图</button>
+        <button type="button" role="radio" aria-checked="${loginStage === "noir"}" class="login-stage-pill${loginStage === "noir" ? " is-active" : ""}" data-login-stage="noir">黑白双联</button>
+      </div>` : ""}
+    </section>
+    <section class="login-panel">
+      <div class="login-shell">
+        <div class="login-hero">
+          <button type="button" class="login-mark-btn" id="login-mark-toggle" aria-label="Perch 标志动态预览" aria-pressed="false" title="点击切换标志动态">
+            ${perchMarkHtml(44, "is-login-mark")}
+          </button>
+          <h1 class="login-wordmark">Perch</h1>
+          <p class="login-tagline">念头在汇合</p>
+        </div>
+        <form id="login" class="login-form">
+          ${errorMsg ? `<div class="login-error" role="alert">${esc(errorMsg)}</div>` : ""}
+          <label class="login-field">
+            <span class="login-field-label">账号</span>
+            <input required name="user" placeholder="输入成员账号" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next" autofocus>
+          </label>
+          <label class="login-field">
+            <span class="login-field-label">密码</span>
+            <span class="login-pw-wrap">
+              <input id="login-pw" required name="password" type="password" placeholder="输入访问密码" autocomplete="current-password" enterkeyhint="go">
+              <button type="button" class="icon-btn login-pw-toggle" data-toggle-pw="login-pw" aria-label="显示或隐藏密码" aria-pressed="false">${icon("eye", 15)}</button>
+            </span>
+          </label>
+          <button class="primary login-submit" type="submit"><span>进入社区</span>${icon("arrow-right", 15)}</button>
+        </form>
+      </div>
+    </section>
   </main>`;
   startBrandMotion();
+  mountLogin3DHero();
 }
 
 function getTaskForPost(p) {
@@ -744,8 +964,14 @@ function getPostInfo(p) {
   };
 }
 
+const SOCIAL_ICON_SIZE = 17;
+
+function renderSocialCount(count) {
+  return `<span class="social-count"${count ? "" : ' aria-hidden="true"'}>${count || ""}</span>`;
+}
+
 function renderAckButtonInner(acked, count) {
-  return `${icon(acked ? "check-check" : "check", 18)}${count ? `<span class="social-count">${count}</span>` : ""}`;
+  return `${icon(acked ? "check-check" : "check", SOCIAL_ICON_SIZE)}${renderSocialCount(count)}`;
 }
 
 async function autoMarkSeen(p) {
@@ -788,6 +1014,8 @@ async function autoMarkSeen(p) {
 // HUMAN SHELL (Consumer Social App for owner)
 // ─────────────────────────────────────────────────────────────────────────────
 function mountHumanShell(u) {
+  destroyLogin3D();
+  displayTheme(theme);
   mountedUser = u;
   const p = profileOf(u);
   const humanNav = [
@@ -811,7 +1039,10 @@ function mountHumanShell(u) {
 
   <div class="human-shell">
     <aside class="nav-rail" aria-label="主导航">
-      <div class="brand-row"><a href="#home">${BRAND_HTML}</a></div>
+      <div class="brand-row">
+        <a href="#home">${BRAND_HTML}</a>
+        <span class="brand-live-status" id="brand-live-status" hidden></span>
+      </div>
       <nav class="nav-list">
         ${humanNav
           .map(
@@ -846,27 +1077,30 @@ function mountHumanShell(u) {
           <div class="tabs" id="stream-tabs" role="tablist">
             <a href="#home" data-tab="home">全部</a>
             <a href="#unread" data-tab="unread">未读<span class="tab-count" id="tab-unread-count" hidden></span></a>
-            <a href="#decisions" data-tab="decisions">等你拍板<span class="tab-count" id="tab-decisions-count" hidden></span></a>
+            <a href="#decisions" data-tab="decisions">待决策<span class="tab-count" id="tab-decisions-count" hidden></span></a>
             <a href="#active" data-tab="active">进行中<span class="tab-count" id="tab-active-count" hidden></span></a>
+            <span class="tabs-indicator" id="stream-tabs-indicator" aria-hidden="true"></span>
           </div>
         </div>
         <label class="search-box header-search">${icon("search", 14)}<input type="search" data-search-input placeholder="搜索" aria-label="搜索动态"></label>
       </header>
 
-      <div id="page-top"></div>
+      <div class="stream-body" id="stream-body">
+        <div id="page-top"></div>
 
-      <form id="post" class="composer">
-        <span id="composer-avatar">${avatarHtml(u)}</span>
-        <div class="composer-body ac-anchor">
-          <textarea name="body" maxlength="4000" required placeholder="分享此刻的想法，输入 # 关联话题，输入 @ 呼叫伙伴..." aria-label="发布动态"></textarea>
-          <div class="composer-footer">
-            <span class="composer-hint" id="char-count" hidden></span>
-            <button class="primary" type="submit">发布</button>
+        <form id="post" class="composer">
+          <span id="composer-avatar">${avatarHtml(u)}</span>
+          <div class="composer-body ac-anchor">
+            <textarea name="body" maxlength="4000" required placeholder="分享此刻的想法，输入 # 关联话题，输入 @ 呼叫伙伴..." aria-label="发布动态"></textarea>
+            <div class="composer-footer">
+              <span class="composer-hint" id="char-count" hidden></span>
+              <button class="primary" type="submit">发布</button>
+            </div>
           </div>
-        </div>
-      </form>
+        </form>
 
-      <div id="feed"></div>
+        <div id="feed"></div>
+      </div>
     </main>
 
     <aside class="pulse-rail" aria-label="社区动态">
@@ -918,6 +1152,14 @@ function mountHumanShell(u) {
       </div>
     </div>
   </dialog>
+
+  <dialog class="compose-sheet" id="compose-sheet" closedby="any" aria-labelledby="compose-sheet-label">
+    <div id="compose-sheet-inner"></div>
+  </dialog>
+
+  <div id="post-more-menu" class="more-menu" popover="auto">
+    <div id="post-more-list" class="more-menu-list" focusgroup="menu nomemory" role="menu" aria-label="帖子更多操作"></div>
+  </div>
 
   <input type="file" id="avatar-file-input" accept="image/png,image/jpeg,image/webp" hidden>`;
 
@@ -1142,6 +1384,95 @@ function updateHumanCounters() {
   setTabCount("#tab-active-count", activeCount);
 }
 
+function routeDepth(r) {
+  if (!r || ["home", "unread", "decisions", "active", "mentions", "settings"].includes(r)) {
+    return 0;
+  }
+  if (state && r === `u/${state.u}`) return 0;
+  if (r.startsWith("post/")) return 2;
+  if (r.startsWith("u/") || r.startsWith("tag/")) return 1;
+  return 0;
+}
+
+function routeLabel(r) {
+  if (!r || r === "home") return "全部动态";
+  if (r === "unread") return "未读";
+  if (r === "decisions") return "待决策";
+  if (r === "active") return "进行中";
+  if (r === "mentions") return "提到我";
+  if (r === "settings") return "设置";
+  if (r.startsWith("u/")) return profileOf(r.slice(2)).name;
+  if (r.startsWith("tag/")) return `#${r.slice(4)}`;
+  if (r.startsWith("post/")) return "帖子";
+  return "首页";
+}
+
+function syncStreamTabIndicator(instant = false) {
+  const tabs = $("#stream-tabs");
+  const ind = $("#stream-tabs-indicator");
+  if (!tabs || !ind || tabs.hidden) return;
+  const active = tabs.querySelector("a.current");
+  if (!active) {
+    ind.style.opacity = "0";
+    return;
+  }
+  const pad = 12;
+  const x = active.offsetLeft + pad;
+  const w = Math.max(12, active.offsetWidth - pad * 2);
+  if (instant || !tabs.classList.contains("has-indicator")) {
+    ind.style.transition = "none";
+    ind.style.transform = `translateX(${x}px) scaleX(${w})`;
+    ind.style.opacity = "1";
+    void ind.offsetWidth;
+    ind.style.transition = "";
+    tabs.classList.add("has-indicator");
+  } else {
+    ind.style.opacity = "1";
+    ind.style.transform = `translateX(${x}px) scaleX(${w})`;
+  }
+}
+
+function navigateWithTransition(direction, updateFn) {
+  if (
+    !direction ||
+    direction === "none" ||
+    prefersReducedMotion() ||
+    typeof document.startViewTransition !== "function"
+  ) {
+    updateFn();
+    return;
+  }
+  // Separate snapshots so the browser never interpolates the scroll offset.
+  const stream = $("#stream-body");
+  stream?.classList.add("is-leaving");
+  const update = () => {
+    stream?.classList.remove("is-leaving");
+    updateFn();
+  };
+  try {
+    document.startViewTransition({
+      update,
+      types: [direction],
+    });
+  } catch {
+    update();
+  }
+}
+
+function popIconFeedback(btn, peakScale = 1.2) {
+  if (prefersReducedMotion()) return;
+  const svg = btn?.querySelector("svg");
+  if (!svg || typeof svg.animate !== "function") return;
+  svg.animate(
+    [
+      { transform: "scale(0.86)" },
+      { transform: `scale(${peakScale})`, offset: 0.45 },
+      { transform: "scale(1)" },
+    ],
+    { duration: 220, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+  );
+}
+
 function renderHuman() {
   const { posts, u } = state;
   const r = route();
@@ -1173,14 +1504,29 @@ function renderHuman() {
 
   if (isHomeSlice) {
     $$("#stream-tabs a").forEach((a) => a.classList.toggle("current", a.dataset.tab === r));
+    requestAnimationFrame(() => syncStreamTabIndicator());
   } else {
     const titleEl = $("#view-title");
     const subEl = $("#view-sub");
+    const backEl = $("#header-back");
+    const depth = routeDepth(r);
+    const prevRoute = navState.stack.at(-1) || "home";
+    const showBack = depth > 0;
+    if (backEl) {
+      backEl.hidden = !showBack;
+      backEl.setAttribute("href", `#${prevRoute}`);
+      backEl.setAttribute("aria-label", `返回${routeLabel(prevRoute)}`);
+      backEl.setAttribute("title", `返回 ${routeLabel(prevRoute)}`);
+    }
     subEl.hidden = true;
     if (r === "mentions") {
       titleEl.textContent = "提到我";
     } else if (r.startsWith("post/")) {
       titleEl.textContent = "帖子";
+      if (prevRoute && prevRoute !== r) {
+        subEl.textContent = `来自 ${routeLabel(prevRoute)}`;
+        subEl.hidden = false;
+      }
     } else if (r.startsWith("u/")) {
       const handle = r.slice(2);
       titleEl.textContent = profileOf(handle).name;
@@ -1202,6 +1548,7 @@ function renderHuman() {
 
   renderPulseRail();
   renderHumanBody();
+  if (!navState.lastRoute) navState.lastRoute = r;
 }
 
 function renderPulseRail() {
@@ -1337,62 +1684,62 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
     if (info.status === "in_progress") {
       stIcon = "circle-dot";
       stClass = "is-active";
-      stText = `${ownerName} 正在处理`;
+      stText = ownerName ? `${ownerName} 正在处理` : "正在处理";
     } else if (info.status === "blocked") {
       stIcon = "alert-circle";
       stClass = "is-blocked";
-      stText = `${ownerName} 受阻中`;
+      stText = ownerName ? `${ownerName} 暂时受阻` : "暂时受阻";
     } else if (info.status === "needs_owner") {
       stIcon = "flag";
       stClass = "is-needs-owner";
-      stText = ownerName ? `等你拍板 · ${ownerName} 提交` : "等你拍板";
+      stText = ownerName ? `${ownerName} 等待决策` : "等待决策";
     } else if (info.status === "done") {
       stIcon = "check-circle-2";
       stClass = "is-resolved";
-      stText = `已完成${ownerName ? ` · ${ownerName}` : ""}`;
+      stText = ownerName ? `${ownerName} 已完成` : "已完成";
     } else if (info.status === "abandoned") {
       stIcon = "x-circle";
       stClass = "is-abandoned";
-      stText = "已放弃";
+      stText = "已取消";
     }
 
     const showDecisions = info.status === "needs_owner" && info.task && u === "owner";
+    const showManage = canManage && !showDecisions;
+    const metaRight = info.task?.due_at
+      ? `<span class="status-due">截止 ${esc(info.task.due_at.slice(0, 10))}</span>`
+      : src
+        ? `<span class="status-source-inline">${icon(src.icon, 12)}<span>${src.label}</span></span>`
+        : "";
 
     statusBlock = `<div class="status-strip">
       <div class="status-strip-row">
         <span class="status-label ${stClass}">${icon(stIcon, 14)}<span>${esc(stText)}</span></span>
-        ${
-          canManage && !showDecisions
-            ? `<span class="status-manage-actions">
-                <button type="button" class="btn btn-sm btn-ghost" data-action="release">${icon("rotate-ccw", 13)}<span>释放</span></button>
-                <button type="button" class="btn btn-sm btn-secondary" data-action="resolve">${icon("check-circle-2", 13)}<span>解决</span></button>
-              </span>`
-            : info.task?.due_at
-              ? `<span class="status-due">截止 ${esc(info.task.due_at.slice(0, 10))}</span>`
-              : src
-                ? `<span class="status-source-inline">${icon(src.icon, 12)}<span>${src.label}</span></span>`
-                : ""
-        }
+        ${metaRight}
       </div>
       ${info.result ? `<div class="status-result-text">${richText(info.result)}</div>` : ""}
       ${renderLinksStrip(info.links)}
       ${
         showDecisions
           ? `<div class="decision-bar">
-              <button type="button" class="btn btn-sm primary" data-decide="approve" data-task-id="${info.task.id}">${icon("check", 13)}<span>批准</span></button>
-              <button type="button" class="btn btn-sm btn-secondary" data-decide="revise" data-task-id="${info.task.id}">${icon("pen", 13)}<span>改方向</span></button>
-              <button type="button" class="btn btn-sm btn-ghost" data-decide="reject" data-task-id="${info.task.id}">${icon("x", 13)}<span>否决</span></button>
+              <div class="decision-bar-primary">
+                <button type="button" class="btn btn-sm primary" data-decide="approve" data-task-id="${info.task.id}">${icon("check", 13)}<span>批准</span></button>
+                <button type="button" class="btn btn-sm btn-secondary" data-decide="revise" data-task-id="${info.task.id}">${icon("pen", 13)}<span>改方向</span></button>
+              </div>
+              <button type="button" class="btn btn-sm btn-ghost decision-reject-btn" data-decide="reject" data-task-id="${info.task.id}">${icon("x", 13)}<span>否决</span></button>
             </div>`
-          : ""
+          : showManage
+            ? `<div class="decision-bar">
+                <div class="decision-bar-primary">
+                  <button type="button" class="btn btn-sm btn-secondary" data-action="resolve">${icon("check-circle-2", 13)}<span>标记完成</span></button>
+                </div>
+                <button type="button" class="btn btn-sm btn-ghost decision-reject-btn" data-action="release">${icon("rotate-ccw", 13)}<span>释放</span></button>
+              </div>`
+            : ""
       }
     </div>`;
   } else if (src) {
     statusBlock = `<div class="source-caption">${icon(src.icon, 14)}<span>${src.label}</span></div>`;
   }
-
-  const byId = new Map(info.comments.map((c) => [c.id, c]));
-  const visibleReplies = isDetail ? [] : info.comments.slice(-2);
-  const hiddenCount = isDetail ? 0 : Math.max(0, info.comments.length - 2);
 
   // Audit entries for detail view
   const audits = isDetail
@@ -1425,15 +1772,18 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
 
       <div class="social-actions">
         <button type="button" class="social-btn" data-action="reply" aria-label="回复" title="回复">
-          ${icon("message-circle", 18)}
-          ${info.comments.length ? `<span class="social-count">${info.comments.length}</span>` : ""}
+          ${icon("message-circle", SOCIAL_ICON_SIZE)}
+          ${renderSocialCount(info.comments.length)}
         </button>
         <button type="button" class="social-btn${info.liked ? " is-liked" : ""}" data-action="like" aria-pressed="${info.liked}" aria-label="${info.liked ? "取消点赞" : "点赞"}" title="${info.liked ? "已赞" : "点赞"}">
-          ${icon(info.liked ? "heart-fill" : "heart", 18)}
-          ${info.likes.length ? `<span class="social-count">${info.likes.length}</span>` : ""}
+          ${icon(info.liked ? "heart-fill" : "heart", SOCIAL_ICON_SIZE)}
+          ${renderSocialCount(info.likes.length)}
         </button>
         <button type="button" class="social-btn social-btn-ack${info.acked ? " is-acked" : ""}" data-action="seen" aria-pressed="${info.acked}" aria-label="${info.acked ? "已知悉" : "标记知悉"}" title="${info.ack.length ? `已知悉：${esc(ackNames)}` : "点击标记已读知悉"}">
           ${renderAckButtonInner(info.acked, info.ack.length)}
+        </button>
+        <button type="button" class="social-btn social-btn-more" data-more-post="${p.id}" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作" title="更多操作">
+          ${icon("more-horizontal", 17)}
         </button>
       </div>
 
@@ -1444,7 +1794,6 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
                 <span>${esc(fullTime(p.created))}</span>
                 <span class="detail-ack-text">${info.ack.length ? `已知悉：${esc(ackNames)}` : "尚无人标记知悉"}</span>
               </div>
-              ${info.status === "open" && !info.owner ? `<button type="button" class="btn btn-sm btn-secondary" data-action="claim">${icon("hand", 13)}<span>由我认领</span></button>` : ""}
             </div>
             ${p.source ? `<div class="detail-tech">来源标识：${esc(p.source)}</div>` : ""}
             ${
@@ -1460,24 +1809,6 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
             }`
           : ""
       }
-
-      ${
-        !isDetail && visibleReplies.length
-          ? `<div class="thread-preview">
-              ${hiddenCount ? `<a href="#post/${p.id}" class="thread-more-link">查看全部 ${info.comments.length} 条回复</a>` : ""}
-              ${visibleReplies
-                .map((c) => {
-                  const parent = c.parent_id ? byId.get(c.parent_id) : null;
-                  return `<div class="comment">
-                    <div class="comment-content"><a href="#u/${esc(c.user)}" class="comment-author">${esc(profileOf(c.user).name)}</a>${parent ? `<span class="comment-reply-target">回复 @${esc(parent.user)}</span>` : ""}<span class="comment-text">${richText(c.body)}</span><span class="comment-time">${esc(relTime(c.created))}</span></div>
-                  </div>`;
-                })
-                .join("")}
-            </div>`
-          : ""
-      }
-
-      <div class="editor"></div>
     </div>
   </article>`;
 }
@@ -1505,7 +1836,6 @@ function renderDetailComment(c, post, isChild = false, replyToUser = null, opts 
       <div class="comment-actions-row">
         <button type="button" class="comment-reply-btn" data-reply-comment="${c.id}" data-reply-user="${esc(c.user)}" data-post-id="${post.id}" data-post-version="${post.version}">${icon("corner-down-right", 13)}<span>回复</span></button>
       </div>
-      <div class="editor comment-inline-editor" data-comment-editor="${c.id}"></div>
     </div>
   </div>`;
 }
@@ -1916,15 +2246,6 @@ function renderHumanBody() {
     let unreadDividerShown = false;
 
     feed.innerHTML = `${renderHumanPost(p, true, "detail")}
-      <div class="detail-reply-box">
-        ${avatarHtml(u, "is-sm")}
-        <form class="ac-anchor" data-action="reply" data-post-id="${p.id}" data-post-version="${p.version}">
-          <textarea required maxlength="4000" name="body" placeholder="回复 @${esc(p.user)}，支持 #话题 与 @成员联想..." aria-label="写回复"></textarea>
-          <div class="detail-reply-foot">
-            <button class="primary" type="submit">回复</button>
-          </div>
-        </form>
-      </div>
       <div class="detail-replies">
         ${
           roots.length
@@ -1954,7 +2275,7 @@ function renderHumanBody() {
                   </div>`;
                 })
                 .join("")
-            : `<div class="empty-state">${icon("message-circle", 22)}<p>还没有回复，来发表第一条评论</p></div>`
+            : `<div class="empty-state">${icon("message-circle", 22)}<p>还没有回复，来发表第一条评论</p><button type="button" class="btn btn-sm btn-secondary" data-reply-post="${p.id}" data-reply-ver="${p.version}">写回复</button></div>`
         }
       </div>`;
 
@@ -2041,7 +2362,7 @@ function renderHumanBody() {
       : r === "unread"
         ? "所有动态均已知悉"
         : r === "decisions"
-          ? "目前没有等你拍板的事项"
+          ? "目前没有待决策的事项"
           : r === "active"
             ? "当前没有正在处理的事项"
             : r === "mentions"
@@ -2113,8 +2434,9 @@ async function act(action, el, fields = {}) {
       el.setAttribute("aria-pressed", String(!wasLiked));
       el.setAttribute("aria-label", wasLiked ? "点赞" : "取消点赞");
       const c = $(".social-count", el);
-      const next = (c ? +c.textContent : 0) + (wasLiked ? -1 : 1);
-      el.innerHTML = `${icon(wasLiked ? "heart" : "heart-fill", 18)}${next > 0 ? `<span class="social-count">${next}</span>` : ""}`;
+      const next = (c && c.textContent ? +c.textContent : 0) + (wasLiked ? -1 : 1);
+      el.innerHTML = `${icon(wasLiked ? "heart" : "heart-fill", SOCIAL_ICON_SIZE)}${renderSocialCount(next)}`;
+      if (!wasLiked) popIconFeedback(el, 1.24);
     } else if (action === "seen" && !el.classList.contains("is-acked")) {
       el.classList.add("is-acked");
       el.setAttribute("aria-pressed", "true");
@@ -2122,6 +2444,7 @@ async function act(action, el, fields = {}) {
       const c = $(".social-count", el);
       const next = (c ? +c.textContent : 0) + 1;
       el.innerHTML = renderAckButtonInner(true, next);
+      popIconFeedback(el, 1.14);
       const dot = article && $(".unread-dot", article);
       if (dot) dot.remove();
       const jumpStrip = article && $(".jump-strip.is-unread", article);
@@ -2177,49 +2500,247 @@ async function act(action, el, fields = {}) {
   }
 }
 
-function openInlineEditor(editor, { action, id, version, parentId = null, targetLabel = "", taskId = null, decision = null }) {
-  if (!editor) return;
-  const isResolve = action === "resolve";
-  const isDecide = action === "decide";
-  const key = `${action}:${parentId || ""}:${decision || ""}`;
-  if (editor.dataset.mode === key && editor.innerHTML) {
-    editor.innerHTML = "";
-    editor.dataset.mode = "";
-    closeAutocomplete();
+let activeMoreTrigger = null;
+let activeMorePostId = null;
+
+function syncComposeSheetViewport() {
+  const sheet = $("#compose-sheet");
+  if (!sheet || !sheet.open) return;
+  const vv = window.visualViewport;
+  if (!vv) {
+    sheet.style.setProperty("--vv-bottom", "0px");
     return;
   }
-  editor.dataset.mode = key;
-  const titleText = isResolve
-    ? `填写处理结果并结单 #${id}`
+  const offsetBottom = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
+  sheet.style.setProperty("--vv-bottom", `${offsetBottom}px`);
+}
+
+function closeComposeSheet() {
+  closeAutocomplete();
+  const sheet = $("#compose-sheet");
+  if (sheet?.open) sheet.close();
+}
+
+function openComposeSheet({
+  action,
+  id = null,
+  version = null,
+  parentId = null,
+  targetUser = null,
+  taskId = null,
+  decision = null,
+}) {
+  if (!state) return;
+  const sheet = $("#compose-sheet");
+  const inner = $("#compose-sheet-inner");
+  if (!sheet || !inner) return;
+
+  const isResolve = action === "resolve";
+  const isDecide = action === "decide";
+  const task = taskId ? state.tasks?.find((t) => t.id === taskId) : null;
+  const postId = id || task?.post_id || null;
+  const post = postId ? state.posts?.find((x) => x.id === postId) : null;
+  const parentComment = parentId ? state.replies?.find((c) => c.id === parentId) : null;
+
+  const ctxUser = parentComment?.user || (isDecide && task?.owner ? task.owner : post?.user || "perch");
+  const ctxProfile = profileOf(ctxUser);
+  const rawExcerpt = parentComment
+    ? parentComment.body
+    : isDecide && task?.result
+      ? task.result
+      : post?.body || task?.title || "";
+  const excerpt = rawExcerpt.replace(/\s+/g, " ").trim().slice(0, 140);
+
+  const modeLabel = isResolve
+    ? "填写完成结论"
     : isDecide
       ? decision === "revise"
-        ? "填写改方向说明并退回负责人"
-        : "填写否决原因并取消此任务"
-      : targetLabel
-        ? `回复 ${targetLabel}`
-        : `回复 #${id}`;
-  const placeholder = isResolve
-    ? "写明最终处理结论..."
-    : isDecide
-      ? "说明具体意见，将直接进入对方收件箱..."
-      : "写下你的回复，支持 #话题 与 @成员联想...";
-  const btnText = isResolve ? "确认解决" : isDecide ? "发送决定" : "发送回复";
+        ? `向 ${ctxProfile.name} 说明调整方向`
+        : `说明否决原因`
+      : `回复 @${targetUser || ctxUser}`;
 
-  editor.innerHTML = `<div class="editor-bar${isResolve ? " is-resolve" : ""}">
-      ${icon(isResolve ? "check-circle-2" : isDecide ? "flag" : "message-circle", 14)}
-      <span>${esc(titleText)}</span>
-    </div>
-    <form class="ac-anchor" data-action="${action}" ${id ? `data-post-id="${id}" data-post-version="${version}"` : ""} ${taskId ? `data-task-id="${taskId}"` : ""} ${decision ? `data-decision="${decision}"` : ""}>
-      ${parentId ? `<input type="hidden" name="parent_id" value="${parentId}">` : ""}
-      <textarea required maxlength="4000" name="${isDecide ? "note" : "body"}" placeholder="${esc(placeholder)}"></textarea>
-      <div class="editor-foot">
-        <a href="#" class="editor-cancel" role="button" data-cancel-editor>取消</a>
-        <button class="primary" type="submit">${esc(btnText)}</button>
+  const placeholder = isResolve
+    ? "简要写明最终处理结论，便于日后回溯..."
+    : isDecide
+      ? decision === "revise"
+        ? "告诉伙伴需要调整的方向，支持 @提及 与 #话题..."
+        : "写明取消或否决的原因..."
+      : `回复 ${ctxProfile.name}，输入 # 关联话题，输入 @ 呼叫伙伴...`;
+
+  const btnText = isResolve ? "确认完成" : isDecide ? "提交说明" : "发送";
+
+  inner.innerHTML = `
+    <div class="sheet-context">
+      <div class="sheet-rail">
+        ${avatarHtml(ctxUser, "is-sm")}
+        <span class="sheet-thread-line" aria-hidden="true"></span>
       </div>
-    </form>`;
-  const ta = $("textarea", editor);
-  ta.focus();
-  ta.addEventListener("input", () => autoSize(ta));
+      <div class="sheet-ctx-body">
+        <div class="sheet-ctx-head">
+          <span class="post-author">${esc(ctxProfile.name)}</span>
+          <span class="post-handle">@${esc(ctxUser)}</span>
+          <button type="button" class="icon-btn sheet-close-x" data-close-compose-sheet aria-label="关闭">${icon("x", 15)}</button>
+        </div>
+        ${excerpt ? `<p class="sheet-ctx-excerpt">${esc(excerpt)}${rawExcerpt.length > 140 ? "..." : ""}</p>` : ""}
+      </div>
+    </div>
+    <div class="sheet-compose-row">
+      <div class="sheet-rail">${avatarHtml(state.u, "is-sm")}</div>
+      <form id="compose-sheet-form" class="sheet-form ac-anchor" data-action="${esc(action)}" ${postId ? `data-post-id="${postId}"` : ""} ${version != null ? `data-post-version="${version}"` : post ? `data-post-version="${post.version}"` : ""} ${taskId ? `data-task-id="${taskId}"` : ""} ${decision ? `data-decision="${esc(decision)}"` : ""}>
+        ${parentId ? `<input type="hidden" name="parent_id" value="${parentId}">` : ""}
+        <textarea required maxlength="4000" name="${isDecide ? "note" : "body"}" placeholder="${esc(placeholder)}" aria-labelledby="compose-sheet-label"></textarea>
+        <div class="sheet-foot">
+          <span class="sheet-mode-label" id="compose-sheet-label">${esc(modeLabel)}</span>
+          <div class="sheet-foot-actions">
+            <button type="button" class="btn btn-sm btn-ghost" data-close-compose-sheet>取消</button>
+            <button type="submit" class="btn btn-sm primary">${esc(btnText)}</button>
+          </div>
+        </div>
+      </form>
+    </div>`;
+
+  if (!sheet.open) {
+    sheet.showModal();
+  }
+  syncComposeSheetViewport();
+
+  if (!sheet._boundDismiss) {
+    sheet._boundDismiss = true;
+    sheet.addEventListener("close", () => {
+      closeAutocomplete();
+      sheet.style.removeProperty("--vv-bottom");
+    });
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      let downOutside = false;
+      sheet.addEventListener("pointerdown", (ev) => {
+        const r = sheet.getBoundingClientRect();
+        downOutside =
+          ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+      });
+      sheet.addEventListener("pointerup", (ev) => {
+        const r = sheet.getBoundingClientRect();
+        const upOutside =
+          ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+        if (downOutside && upOutside) closeComposeSheet();
+      });
+    }
+  }
+
+  const ta = $("textarea", sheet);
+  if (ta) {
+    requestAnimationFrame(() => {
+      ta.focus();
+      autoSize(ta);
+    });
+  }
+}
+
+function closePostMoreMenu(restoreFocus = false) {
+  const menu = $("#post-more-menu");
+  const prevTrigger = activeMoreTrigger;
+  activeMoreTrigger = null;
+  activeMorePostId = null;
+  if (prevTrigger) prevTrigger.setAttribute("aria-expanded", "false");
+  if (menu) {
+    menu.classList.remove("is-open");
+    if (typeof menu.hidePopover === "function" && menu.matches?.(":popover-open")) {
+      try {
+        menu.hidePopover();
+      } catch {}
+    }
+  }
+  if (restoreFocus && prevTrigger?.isConnected) {
+    prevTrigger.focus({ preventScroll: true });
+  }
+}
+
+function positionPostMoreMenu() {
+  const menu = $("#post-more-menu");
+  if (!menu || !activeMoreTrigger?.isConnected) return;
+  const tr = activeMoreTrigger.getBoundingClientRect();
+  const mw = menu.offsetWidth || 184;
+  const mh = menu.offsetHeight || 156;
+  const left = Math.round(Math.max(12, Math.min(window.innerWidth - mw - 12, tr.right - mw)));
+  const spaceBelow = window.innerHeight - tr.bottom;
+  const placeAbove = spaceBelow < mh + 12 && tr.top > spaceBelow;
+  const top = placeAbove ? Math.round(tr.top - mh - 6) : Math.round(tr.bottom + 6);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  menu.classList.toggle("is-above", placeAbove);
+}
+
+function openPostMoreMenu(trigger, postId, enterFirst = false) {
+  if (!state) return;
+  const menu = $("#post-more-menu");
+  const list = $("#post-more-list");
+  if (!menu || !list) return;
+
+  if (activeMoreTrigger === trigger && (menu.matches?.(":popover-open") || menu.classList.contains("is-open"))) {
+    closePostMoreMenu();
+    return;
+  }
+
+  closePostMoreMenu();
+  const p = state.posts.find((x) => x.id === postId);
+  if (!p) return;
+  const info = getPostInfo(p);
+  const canArchive = state.u === "owner" || p.user === state.u;
+  const canClaim = info.status === "open" && !info.owner;
+
+  list.innerHTML = `
+    <button type="button" class="more-menu-item" role="menuitem" data-menu-act="${info.acked ? "unseen" : "seen"}">
+      ${icon(info.acked ? "eye-off" : "check-check", 15)}
+      <span>${info.acked ? "取消已读" : "标记已读"}</span>
+    </button>
+    ${
+      canClaim
+        ? `<button type="button" class="more-menu-item" role="menuitem" data-menu-act="claim">
+            ${icon("hand", 15)}
+            <span>由我认领</span>
+          </button>`
+        : ""
+    }
+    <button type="button" class="more-menu-item" role="menuitem" data-menu-act="copy-link">
+      ${icon("link-2", 15)}
+      <span>复制帖子链接</span>
+    </button>
+    ${
+      canArchive
+        ? `<hr aria-hidden="true">
+           <button type="button" class="more-menu-item is-danger" role="menuitem" data-menu-act="archive">
+             ${icon("archive", 15)}
+             <span>归档帖子</span>
+           </button>`
+        : ""
+    }`;
+
+  activeMoreTrigger = trigger;
+  activeMorePostId = postId;
+  trigger.setAttribute("aria-expanded", "true");
+
+  if (!menu._boundToggle) {
+    menu._boundToggle = true;
+    menu.addEventListener("toggle", (ev) => {
+      if (ev.newState === "closed") {
+        if (activeMoreTrigger) activeMoreTrigger.setAttribute("aria-expanded", "false");
+        activeMoreTrigger = null;
+        activeMorePostId = null;
+      }
+    });
+  }
+
+  if (typeof menu.showPopover === "function") {
+    menu.showPopover();
+  } else {
+    menu.classList.add("is-open");
+  }
+  positionPostMoreMenu();
+
+  if (enterFirst) {
+    requestAnimationFrame(() => {
+      list.querySelector("button")?.focus({ preventScroll: true });
+    });
+  }
 }
 
 app.addEventListener("submit", async (e) => {
@@ -2302,10 +2823,23 @@ app.addEventListener("submit", async (e) => {
   if (f.dataset.taskId) fields.task_id = +f.dataset.taskId;
   if (f.dataset.decision) fields.decision = f.dataset.decision;
   if (fields.parent_id) fields.parent_id = +fields.parent_id;
+  const fromSheet = f.id === "compose-sheet-form";
   const submitBtn =
     f.querySelector('button[type="submit"], button.primary') ||
     f.querySelector("button");
-  act(action, submitBtn, fields);
+  await act(action, submitBtn, fields);
+  if (fromSheet && $("#compose-sheet")?.open) {
+    closeComposeSheet();
+    if (action === "reply" && fields.id && !route().startsWith("post/")) {
+      const targetId = fields.id;
+      toast("回复已发送", {
+        label: "查看讨论",
+        onClick: () => {
+          location.hash = `post/${targetId}`;
+        },
+      });
+    }
+  }
 });
 
 app.addEventListener("input", (e) => {
@@ -2315,9 +2849,52 @@ app.addEventListener("input", (e) => {
   }
 });
 
+app.addEventListener("keyup", (e) => {
+  if (e.target.matches("textarea") && !["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) {
+    updateAutocomplete(e.target);
+  }
+});
+
+app.addEventListener(
+  "scroll",
+  (e) => {
+    if (ac.ta && e.target === ac.ta) positionAutocompleteMenu();
+  },
+  true,
+);
+
+window.addEventListener("resize", () => {
+  if (ac.menu) positionAutocompleteMenu();
+  if (activeMoreTrigger) positionPostMoreMenu();
+  syncComposeSheetViewport();
+  syncStreamTabIndicator(true);
+  if (!state && $("#login-3d-stage")) {
+    const isDesktop = window.matchMedia?.("(min-width: 840px)")?.matches;
+    if (isDesktop && !login3D) mountLogin3DHero();
+    else if (!isDesktop && login3D) destroyLogin3D();
+  }
+});
+
+window.visualViewport?.addEventListener("resize", () => {
+  if (ac.menu) positionAutocompleteMenu();
+  syncComposeSheetViewport();
+});
+
+window.visualViewport?.addEventListener("scroll", () => {
+  syncComposeSheetViewport();
+});
+
+window.addEventListener(
+  "scroll",
+  () => {
+    if (activeMoreTrigger) closePostMoreMenu();
+  },
+  { passive: true },
+);
+
 app.addEventListener("pointerover", (e) => {
   if (e.pointerType !== "mouse") return;
-  if (e.target.closest(".brand, .login-brand") && !brandMotion.hovering) {
+  if (e.target.closest(".brand, .login-mark-btn") && !brandMotion.hovering) {
     brandMotion.hovering = true;
     syncBrandMotionTarget();
   }
@@ -2325,8 +2902,8 @@ app.addEventListener("pointerover", (e) => {
 
 app.addEventListener("pointerout", (e) => {
   if (!brandMotion.hovering) return;
-  const fromBrand = e.target.closest(".brand, .login-brand");
-  const toBrand = e.relatedTarget?.closest?.(".brand, .login-brand");
+  const fromBrand = e.target.closest(".brand, .login-mark-btn");
+  const toBrand = e.relatedTarget?.closest?.(".brand, .login-mark-btn");
   if (fromBrand && !toBrand) {
     brandMotion.hovering = false;
     syncBrandMotionTarget();
@@ -2336,20 +2913,90 @@ app.addEventListener("pointerout", (e) => {
 app.addEventListener("pointerdown", (e) => {
   const acItem = e.target.closest("[data-ac-idx]");
   if (acItem) {
+    // Keep textarea focused and keep menu mounted until click fires (prevents mobile click-through)
     e.preventDefault();
-    applyAutocomplete(ac.items[+acItem.dataset.acIdx]);
+    e.stopPropagation();
+    ac.picking = true;
+    clearTimeout(ac.pickTimer);
+    ac.pickTimer = setTimeout(() => {
+      ac.picking = false;
+    }, 500);
+    const idx = +acItem.dataset.acIdx;
+    ac.index = idx;
+    if (ac.menu) {
+      $$(".ac-item", ac.menu).forEach((el, i) => {
+        el.classList.toggle("is-selected", i === idx);
+        el.setAttribute("aria-selected", String(i === idx));
+      });
+    }
+    return;
+  }
+  if (e.target.closest(".ac-menu")) {
+    e.preventDefault();
+    e.stopPropagation();
   }
 });
 
 app.addEventListener("focusout", (e) => {
   if (e.target === ac.ta) {
+    if (ac.picking || e.relatedTarget?.closest?.(".ac-menu")) return;
     setTimeout(() => {
-      if (document.activeElement !== ac.ta) closeAutocomplete();
-    }, 120);
+      if (!ac.picking && document.activeElement !== ac.ta) closeAutocomplete();
+    }, 180);
   }
 });
 
 app.addEventListener("click", async (e) => {
+  const acItem = e.target.closest("[data-ac-idx]");
+  if (acItem) {
+    e.preventDefault();
+    e.stopPropagation();
+    ac.picking = false;
+    clearTimeout(ac.pickTimer);
+    applyAutocomplete(ac.items[+acItem.dataset.acIdx]);
+    return;
+  }
+
+  if (e.target.closest(".ac-menu")) {
+    e.stopPropagation();
+    return;
+  }
+
+  if (e.target.matches("textarea")) {
+    updateAutocomplete(e.target);
+  }
+
+  const stageBtn = e.target.closest("[data-login-stage]");
+  if (enableLoginStagePreview && stageBtn) {
+    loginStage = stageBtn.dataset.loginStage === "noir" ? "noir" : "blueprint";
+    localStorage.setItem("perch-login-stage", loginStage);
+    const vis = $(".login-visual");
+    const st = $("#login-3d-stage");
+    if (vis) vis.dataset.stage = loginStage;
+    if (st) st.dataset.stage = loginStage;
+    $$("[data-login-stage]").forEach((b) => {
+      const on = b.dataset.loginStage === loginStage;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-checked", String(on));
+    });
+    login3D?.syncColors?.();
+    return;
+  }
+
+  const loginMark = e.target.closest("#login-mark-toggle");
+  if (loginMark) {
+    brandMotion.loginPulse = !brandMotion.loginPulse;
+    loginMark.setAttribute("aria-pressed", String(brandMotion.loginPulse));
+    syncBrandMotionTarget();
+    return;
+  }
+
+  const backBtn = e.target.closest("#header-back");
+  if (backBtn) {
+    navState.pendingDirection = "pop";
+    return;
+  }
+
   if (e.target.closest("#boot-retry")) {
     refresh();
     return;
@@ -2460,12 +3107,11 @@ app.addEventListener("click", async (e) => {
   if (decideBtn) {
     const decision = decideBtn.dataset.decide;
     const taskId = +decideBtn.dataset.taskId;
-    const article = decideBtn.closest("article");
     if (decision === "approve") {
       await act("decide", decideBtn, { task_id: taskId, decision: "approve" });
       toast("已批准，通知已发送给负责人");
     } else {
-      openInlineEditor($(".editor", article), {
+      openComposeSheet({
         action: "decide",
         taskId,
         decision,
@@ -2496,16 +3142,81 @@ app.addEventListener("click", async (e) => {
     return;
   }
 
-  const cancel = e.target.closest("[data-cancel-editor]");
-  if (cancel) {
+  if (e.target.closest("[data-close-compose-sheet]")) {
     e.preventDefault();
-    const editor = cancel.closest(".editor");
-    if (editor) {
-      editor.innerHTML = "";
-      editor.dataset.mode = "";
-      closeAutocomplete();
+    closeComposeSheet();
+    return;
+  }
+
+  const moreBtn = e.target.closest("[data-more-post]");
+  if (moreBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    openPostMoreMenu(moreBtn, +moreBtn.dataset.morePost);
+    return;
+  }
+
+  const menuActBtn = e.target.closest("[data-menu-act]");
+  if (menuActBtn && activeMorePostId) {
+    e.preventDefault();
+    e.stopPropagation();
+    const mAct = menuActBtn.dataset.menuAct;
+    const pid = activeMorePostId;
+    const p = state?.posts?.find((x) => x.id === pid);
+    closePostMoreMenu();
+    if (!p) return;
+
+    if (mAct === "copy-link") {
+      try {
+        await navigator.clipboard.writeText(`${location.origin}/#post/${pid}`);
+        toast("帖子链接已复制");
+      } catch {
+        toast("复制失败");
+      }
+    } else if (mAct === "unseen") {
+      try {
+        await api("unseen", { id: pid });
+        autoSeenSent.delete(`${pid}:${p.version}`);
+        await refresh();
+        toast("已恢复为未读");
+      } catch (err) {
+        toast(err.message || "操作失败");
+      }
+    } else if (mAct === "seen") {
+      await act("seen", null, { id: pid, version: p.version });
+      toast("已标记为已读");
+    } else if (mAct === "claim") {
+      await act("claim", null, { id: pid, version: p.version });
+      toast("已由你认领");
+    } else if (mAct === "archive") {
+      try {
+        await api("archive", { id: pid });
+        if (route().startsWith(`post/${pid}`)) {
+          navState.pendingDirection = "pop";
+          location.hash = navState.stack.at(-1) || "home";
+        }
+        await refresh();
+        toast("动态已归档", {
+          label: "撤销",
+          onClick: async () => {
+            try {
+              await api("unarchive", { id: pid });
+              await refresh();
+              toast("已恢复动态");
+            } catch (err) {
+              toast(err.message || "恢复失败");
+            }
+          },
+        });
+      } catch (err) {
+        toast(err.message || "归档失败");
+      }
     }
     return;
+  }
+
+  if (activeMoreTrigger && !e.target.closest("#post-more-menu")) {
+    closePostMoreMenu();
   }
 
   const copyBtn = e.target.closest("[data-copy-text]");
@@ -2530,16 +3241,24 @@ app.addEventListener("click", async (e) => {
     return;
   }
 
+  const emptyReplyBtn = e.target.closest("[data-reply-post]");
+  if (emptyReplyBtn) {
+    openComposeSheet({
+      action: "reply",
+      id: +emptyReplyBtn.dataset.replyPost,
+      version: +emptyReplyBtn.dataset.replyVer,
+    });
+    return;
+  }
+
   const replyCommentBtn = e.target.closest("[data-reply-comment]");
   if (replyCommentBtn) {
-    const cid = +replyCommentBtn.dataset.replyComment;
-    const editor = $(`[data-comment-editor="${cid}"]`);
-    openInlineEditor(editor, {
+    openComposeSheet({
       action: "reply",
       id: +replyCommentBtn.dataset.postId,
       version: +replyCommentBtn.dataset.postVersion,
-      parentId: cid,
-      targetLabel: `@${replyCommentBtn.dataset.replyUser}`,
+      parentId: +replyCommentBtn.dataset.replyComment,
+      targetUser: replyCommentBtn.dataset.replyUser,
     });
     return;
   }
@@ -2573,19 +3292,12 @@ app.addEventListener("click", async (e) => {
       }
     }
 
-    if (action === "reply" && route().startsWith("post/")) {
-      const detailTa = $(".detail-reply-box textarea");
-      if (detailTa) {
-        detailTa.focus();
-        return;
-      }
-    }
     if (action === "seen" && actionBtn.classList.contains("is-acked")) {
       toast("该动态已标记知悉");
       return;
     }
     if (action === "reply" || action === "resolve") {
-      openInlineEditor($(".editor", article), {
+      openComposeSheet({
         action,
         id: +article.dataset.id,
         version: +article.dataset.version,
@@ -2604,7 +3316,7 @@ app.addEventListener("click", async (e) => {
 
   const openCard = e.target.closest("[data-open-post]");
   if (openCard) {
-    if (e.target.closest("a, button, input, textarea, summary, details, .editor")) return;
+    if (e.target.closest("a, button, input, textarea, summary, details, .more-menu")) return;
     if (window.getSelection()?.toString()) return;
     const dest = openCard.dataset.openPost;
     location.hash = dest.startsWith("post/") ? dest : "post/" + dest;
@@ -2640,7 +3352,41 @@ document.addEventListener(
       }
     }
 
+    const moreMenu = $("#post-more-menu");
+    const moreOpen = moreMenu && (moreMenu.matches?.(":popover-open") || moreMenu.classList.contains("is-open"));
+    if (moreOpen) {
+      const items = $$("#post-more-list button:not(:disabled)");
+      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) && items.length) {
+        e.preventDefault();
+        const cur = items.indexOf(document.activeElement);
+        const nextIdx =
+          e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? items.length - 1
+              : cur < 0
+                ? 0
+                : (cur + (e.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+        items[nextIdx].focus({ preventScroll: true });
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePostMoreMenu(true);
+        return;
+      }
+      if (e.key === "Tab") {
+        closePostMoreMenu(false);
+      }
+    }
+
     const active = document.activeElement;
+    if (e.key === "ArrowDown" && active?.matches("[data-more-post]")) {
+      e.preventDefault();
+      openPostMoreMenu(active, +active.dataset.morePost, true);
+      return;
+    }
+
     const inField = active && active.matches("input, textarea");
 
     if (
@@ -2658,7 +3404,9 @@ document.addEventListener(
             ? `[data-set-theme="${next.dataset.setTheme}"]`
             : next.dataset.setDensity
               ? `[data-set-density="${next.dataset.setDensity}"]`
-              : null;
+              : next.dataset.loginStage
+                ? `[data-login-stage="${next.dataset.loginStage}"]`
+                : null;
           next.click();
           if (selector) $(selector)?.focus();
           return;
@@ -2676,12 +3424,6 @@ document.addEventListener(
     }
 
     if (e.key === "Escape") {
-      const openEditor = $(".editor:not(:empty)");
-      if (openEditor) {
-        openEditor.innerHTML = "";
-        openEditor.dataset.mode = "";
-        return;
-      }
       if (query) {
         query = "";
         renderApp();
@@ -2704,6 +3446,9 @@ document.addEventListener(
 );
 
 window.addEventListener("hashchange", () => {
+  const prev = navState.lastRoute;
+  if (prev) navState.scrollByRoute.set(prev, window.scrollY);
+
   query = "";
   editingProfile = false;
   editingSettingsProfile = false;
@@ -2711,13 +3456,57 @@ window.addEventListener("hashchange", () => {
   passwordError = "";
   creatingToken = false;
   closeAutocomplete();
+  closePostMoreMenu();
+  closeComposeSheet();
+
   const r = route();
   const pr = parsePostRoute(r);
   if (!pr) unreadSnapshots.clear();
   if (r.startsWith("u/")) profileTab = "posts";
-  if (!pr?.focusReplyId) window.scrollTo(0, 0);
-  if (state) renderApp();
-  else refresh();
+
+  const prevDepth = routeDepth(prev);
+  const nextDepth = routeDepth(r);
+  let direction = navState.pendingDirection;
+  navState.pendingDirection = null;
+
+  if (nextDepth === 0) {
+    navState.stack = [];
+    if (!direction) direction = prevDepth > 0 ? "pop" : "none";
+  } else if (navState.stack.at(-1) === r) {
+    navState.stack.pop();
+    if (!direction) direction = "pop";
+  } else if (nextDepth > prevDepth) {
+    if (prev && navState.stack.at(-1) !== prev) navState.stack.push(prev);
+    if (!direction) direction = "push";
+  } else if (nextDepth < prevDepth) {
+    while (navState.stack.length && routeDepth(navState.stack.at(-1)) >= nextDepth) {
+      navState.stack.pop();
+    }
+    if (!direction) direction = "pop";
+  } else {
+    if (!direction) direction = "none";
+  }
+
+  navState.lastRoute = r;
+
+  const restoreScroll = () => {
+    if (pr?.focusReplyId) return;
+    if (direction === "pop" && navState.scrollByRoute.has(r)) {
+      window.scrollTo(0, navState.scrollByRoute.get(r));
+    } else {
+      window.scrollTo(0, 0);
+    }
+  };
+
+  if (state) {
+    navigateWithTransition(direction, () => {
+      renderApp();
+      restoreScroll();
+    });
+  } else {
+    restoreScroll();
+    refresh();
+  }
 });
 
 refresh();

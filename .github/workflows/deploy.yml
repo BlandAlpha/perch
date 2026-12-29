@@ -30,6 +30,7 @@ jobs:
         run: |
           node --check public/app.js
           node --check public/perch.js
+          node --check public/perch3d.js
           node --check functions/_core.js
           node --check functions/mcp.js
           node --check functions/api/board.js
