@@ -4,13 +4,9 @@ const app = $("#app");
 const toastEl = $("#toast");
 
 let state = null;
+let feedIndex = null;
 let mountedUser = null;
 let query = "";
-let profileTab = "posts"; // "posts" | "active" | "resolved" | "replies"
-let editingProfile = false;
-let editingSettingsProfile = false;
-let editingPassword = false;
-let passwordError = "";
 let creatingToken = false;
 let tokenTarget = "dot"; // existing AI handle or "__new__"
 let latestCreatedToken = null; // shown once right after creation
@@ -21,8 +17,6 @@ let loginStage = enableLoginStagePreview && localStorage.getItem("perch-login-st
 let toastTimer = null;
 let ticket = 0;
 const autoSeenSent = new Set();
-const unreadSnapshots = new Map(); // postId -> { seenReplyId, wasUnread, hadPrevSeen }
-
 const cropState = {
   bmp: null,
   zoom: 1,
@@ -46,12 +40,12 @@ const ac = {
   pickTimer: null,
 };
 
-const navState = {
-  lastRoute: null,
-  stack: [],
-  scrollByRoute: new Map(),
-  pendingDirection: null,
-};
+const homeFilters = { home: "全部", unread: "未读", decisions: "待决策", active: "进行中" };
+const tabPages = new Map();
+const historyPages = new Map();
+let page = null;
+let pageSequence = 0;
+history.scrollRestoration = "manual";
 
 const DEFAULT_MEMBERS = ["owner", "dot", "muse"];
 const SYSTEM_HANDLES = new Set(["agora", "perch", "system"]);
@@ -105,6 +99,8 @@ const TAG_RE = /#([\p{L}\p{N}_-]+)/gu;
 
 // Unified Phosphor Icons — Bold weight (viewBox 0 0 256 256, fill currentColor, zero Unicode symbols)
 const PHOSPHOR = {
+  "info": '<path d="M108,84a16,16,0,1,1,16,16A16,16,0,0,1,108,84Zm128,44A108,108,0,1,1,128,20,108.12,108.12,0,0,1,236,128Zm-24,0a84,84,0,1,0-84,84A84.09,84.09,0,0,0,212,128Zm-72,36.68V132a20,20,0,0,0-20-20,12,12,0,0,0-4,23.32V168a20,20,0,0,0,20,20,12,12,0,0,0,4-23.32Z"/>',
+  "funnel-simple": '<path d="M204,136a12,12,0,0,1-12,12H64a12,12,0,0,1,0-24H192A12,12,0,0,1,204,136Zm28-60H24a12,12,0,0,0,0,24H232a12,12,0,0,0,0-24Zm-80,96H104a12,12,0,0,0,0,24h48a12,12,0,0,0,0-24Z"/>',
   home: '<path d="M222.14,105.85l-80-80a20,20,0,0,0-28.28,0l-80,80A19.86,19.86,0,0,0,28,120v96a12,12,0,0,0,12,12h64a12,12,0,0,0,12-12V164h24v52a12,12,0,0,0,12,12h64a12,12,0,0,0,12-12V120A19.86,19.86,0,0,0,222.14,105.85ZM204,204H164V152a12,12,0,0,0-12-12H104a12,12,0,0,0-12,12v52H52V121.65l76-76,76,76Z"/>',
   inbox: '<path d="M208,28H48A20,20,0,0,0,28,48V208a20,20,0,0,0,20,20H208a20,20,0,0,0,20-20V48A20,20,0,0,0,208,28Zm-4,24v92H179.31a19.86,19.86,0,0,0-14.14,5.86L147,168H109L90.83,149.86A19.86,19.86,0,0,0,76.69,144H52V52ZM52,204V168H75l18.14,18.14A19.86,19.86,0,0,0,107.31,192h41.38a19.86,19.86,0,0,0,14.14-5.86L181,168h23v36Z"/>',
   at: '<path d="M128,20a108,108,0,0,0,0,216c22.27,0,45.69-6.73,62.64-18a12,12,0,1,0-13.29-20c-13,8.63-31.89,14-49.35,14a84,84,0,1,1,84-84c0,9.29-1.67,17.08-4.69,21.95-2.64,4.24-6,6.05-11.31,6.05s-8.67-1.81-11.31-6.05c-3-4.87-4.69-12.66-4.69-21.95V88a12,12,0,0,0-23.49-3.46,52,52,0,1,0,8.86,79.57C172.3,174.3,182.81,180,196,180c24.67,0,40-19.92,40-52A108.12,108.12,0,0,0,128,20Zm0,136a28,28,0,1,1,28-28A28,28,0,0,1,128,156Z"/>',
@@ -324,8 +320,9 @@ function profileOf(u) {
 }
 
 const route = () => {
-  const raw =
-    decodeURIComponent(location.hash.slice(1)) ||
+  let hash = location.hash.slice(1);
+  try { hash = decodeURIComponent(hash); } catch { return "home"; }
+  const raw = hash ||
     location.pathname.slice(1) ||
     "home";
   return raw === "agent" ? "home" : raw;
@@ -443,15 +440,14 @@ function autoSize(ta) {
 }
 
 function isUserEditing() {
-  if ($("#avatar-crop-dialog")?.open || $("#compose-sheet")?.open) return true;
+  if ($("dialog[open], details[open], #password-change-form, #settings-profile-form, #token-create-form, .settings-token-reveal")) return true;
   const moreMenu = $("#post-more-menu");
   if (moreMenu && (moreMenu.matches?.(":popover-open") || moreMenu.classList.contains("is-open"))) {
     return true;
   }
   const el = document.activeElement;
   if (el && el.matches("textarea, input:not([type=search])")) return true;
-  const postBody = $("#post textarea");
-  return Boolean(postBody?.value.trim());
+  return false;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -549,18 +545,7 @@ function exportCroppedAvatar() {
 // #HASHTAG & @MENTION AUTOCOMPLETE
 // ─────────────────────────────────────────────────────────────────────────────
 function getTopicStats() {
-  const counts = new Map();
-  if (!state) return [];
-  for (const p of state.posts) {
-    const text = [
-      p.body,
-      ...state.replies.filter((c) => c.post === p.id).map((c) => c.body),
-    ].join(" ");
-    for (const t of new Set(text.match(TAG_RE) || [])) {
-      counts.set(t, (counts.get(t) || 0) + 1);
-    }
-  }
-  return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  return feedIndex?.topics || [];
 }
 
 let acMirror = null;
@@ -608,15 +593,48 @@ function getTextareaCaretCoords(ta, pos) {
   };
 }
 
+function composerTools() {
+  return `<button type="button" class="compose-tool" data-trigger="@" aria-label="提及成员" aria-pressed="false">${icon("at", 14)}提及</button>
+    <button type="button" class="compose-tool" data-trigger="#" aria-label="关联话题" aria-pressed="false">${icon("hash", 14)}话题</button>
+    <span class="composer-hint" hidden></span>`;
+}
+
+function updateComposer(ta) {
+  const count = $(".composer-hint", ta.form);
+  count.textContent = `${ta.value.length}/4000`;
+  count.hidden = !ta.value.length;
+  count.classList.toggle("is-near", ta.value.length >= 3800);
+  $('button[type="submit"]', ta.form).disabled = !ta.value.trim() || ta.readOnly;
+  autoSize(ta);
+}
+
+function triggerSuggestion(btn) {
+  const ta = $("textarea", btn.form);
+  if (ta.readOnly) return;
+  const symbol = btn.dataset.trigger;
+  const start = ta.selectionEnd;
+  const before = ta.value.slice(0, start);
+  const toggle = ta.selectionStart === start && before.endsWith(symbol) &&
+    !/[A-Za-z0-9._-]/.test(before.at(-2) || "");
+  const space = /[A-Za-z0-9._-]$/.test(before) ? " " : "";
+  const insert = toggle ? "" : space + symbol;
+  const from = toggle ? start - 1 : start;
+  if (ta.value.length - ta.selectionEnd + from + insert.length > ta.maxLength) return;
+  ta.focus();
+  ta.setRangeText(insert, from, ta.selectionEnd, "end");
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 function positionAutocompleteMenu() {
   if (!ac.ta || !ac.menu) return;
+  if (ac.ta.closest(".sheet-form")) return;
   const anchor = ac.menu.parentElement;
   if (!anchor) return;
   const anchorRect = anchor.getBoundingClientRect();
   const taRect = ac.ta.getBoundingClientRect();
   const caret = getTextareaCaretCoords(ac.ta, ac.start);
 
-  const menuW = Math.min(264, Math.max(200, window.innerWidth - 24));
+  const menuW = Math.min(340, Math.max(200, window.innerWidth - 24));
   ac.menu.style.width = `${menuW}px`;
   const menuH = ac.menu.offsetHeight || Math.min(224, ac.items.length * 42 + 10);
 
@@ -646,6 +664,11 @@ function positionAutocompleteMenu() {
 
 function closeAutocomplete() {
   if (ac.menu) ac.menu.remove();
+  if (ac.ta) {
+    ac.ta.removeAttribute("aria-activedescendant");
+    ac.ta.removeAttribute("aria-controls");
+    $$("[data-trigger]", ac.ta.form).forEach((btn) => btn.setAttribute("aria-pressed", "false"));
+  }
   clearTimeout(ac.pickTimer);
   ac.ta = null;
   ac.menu = null;
@@ -661,6 +684,13 @@ function applyAutocomplete(item) {
   const val = ta.value;
   const insert = `${item.insert} `;
   const nextVal = val.slice(0, ac.start) + insert + val.slice(ac.end);
+  if (nextVal.length > ta.maxLength) {
+    closeAutocomplete();
+    ta.setCustomValidity("正文不能超过 4000 字符");
+    ta.reportValidity();
+    ta.setCustomValidity("");
+    return;
+  }
   const caret = ac.start + insert.length;
   ta.value = nextVal;
   ta.focus();
@@ -682,20 +712,31 @@ function renderAutocomplete() {
     ac.menu = document.createElement("div");
     ac.menu.className = "ac-menu";
     ac.menu.setAttribute("role", "listbox");
-    anchor.appendChild(ac.menu);
+    ac.menu.id = "suggestions";
+    ac.ta.setAttribute("aria-controls", "suggestions");
+    ac.ta.after(ac.menu);
   }
+  ac.ta.setAttribute("aria-activedescendant", `suggestion-${ac.index}`);
+  $$("[data-trigger]", ac.ta.form).forEach((btn) => btn.setAttribute("aria-pressed", String(btn.dataset.trigger === ac.trigger)));
   ac.menu.innerHTML = ac.items
     .map(
-      (item, idx) => `<button type="button" class="ac-item${idx === ac.index ? " is-selected" : ""}" role="option" aria-selected="${idx === ac.index}" data-ac-idx="${idx}">
-        ${item.avatar ? avatarHtml(item.avatar, "is-xs") : icon("hash", 14)}
+      (item, idx) => `<button type="button" id="suggestion-${idx}" tabindex="-1" class="ac-item${idx === ac.index ? " is-selected" : ""}" role="option" aria-selected="${idx === ac.index}" data-ac-idx="${idx}">
+        ${item.avatar ? avatarHtml(item.avatar, "is-sm") : `<span class="ac-topic">${icon("hash", 15)}</span>`}
         <span class="ac-item-meta">
           <span class="ac-item-label">${esc(item.label)}</span>
-          <span class="ac-item-sub">${esc(item.sub)}</span>
+          ${item.sub ? `<span class="ac-item-sub">${esc(item.sub)}</span>` : ""}
         </span>
+        <span class="ac-extra">${esc(item.extra)}</span>
       </button>`,
     )
     .join("");
   positionAutocompleteMenu();
+  const selected = $(".is-selected", ac.menu);
+  const y = selected.offsetTop;
+  if (y < ac.menu.scrollTop) ac.menu.scrollTop = y;
+  else if (y + selected.offsetHeight > ac.menu.scrollTop + ac.menu.clientHeight) {
+    ac.menu.scrollTop = y + selected.offsetHeight - ac.menu.clientHeight;
+  }
 }
 
 function updateAutocomplete(ta) {
@@ -706,7 +747,7 @@ function updateAutocomplete(ta) {
   const pos = ta.selectionStart ?? 0;
   const before = ta.value.slice(0, pos);
   const match = before.match(/(?:^|[^A-Za-z0-9._-])([@#])([\p{L}\p{N}_-]*)$/u);
-  if (!match) {
+  if (!match || ta.selectionStart !== ta.selectionEnd) {
     closeAutocomplete();
     return;
   }
@@ -725,6 +766,7 @@ function updateAutocomplete(ta) {
           avatar: m,
           label: p.name,
           sub: `@${m}`,
+          extra: p.role,
           insert: `@${m}`,
           hay: `${m} ${nameLower} ${p.role}`.toLowerCase(),
           rank: prefix,
@@ -733,22 +775,29 @@ function updateAutocomplete(ta) {
       .filter((x) => !term || x.hay.includes(term))
       .sort((a, b) => a.rank - b.rank);
   } else {
-    items = getTopicStats()
+    const topics = getTopicStats();
+    items = topics
       .map(([tag, count]) => ({
         avatar: null,
-        label: tag,
-        sub: `${count}`,
+        label: tag.slice(1),
+        extra: `${count} 条动态`,
         insert: tag,
         hay: tag.slice(1).toLowerCase(),
       }))
       .filter((x) => !term || x.hay.includes(term))
+      .sort((a, b) => Number(b.hay.startsWith(term)) - Number(a.hay.startsWith(term)))
       .slice(0, 8);
+    if (term && !topics.some(([t]) => t.slice(1).toLowerCase() === term)) {
+      items.push({ label: match[2], extra: "新话题", insert: `#${match[2]}` });
+    }
   }
 
   if (!items.length) {
     closeAutocomplete();
     return;
   }
+  if (ac.ta !== ta || ac.start !== start || ac.trigger !== trigger || ac.term !== term) ac.index = 0;
+  ac.term = term;
   ac.ta = ta;
   ac.trigger = trigger;
   ac.start = start;
@@ -808,6 +857,8 @@ async function api(action, fields = {}) {
     const d = await res.json().catch(() => ({}));
     if (res.status === 401) {
       state = null;
+      feedIndex = null;
+      latestCreatedToken = null;
       mountedUser = null;
       brandMotion.booting = false;
       syncBrandMotionTarget();
@@ -906,17 +957,42 @@ function renderLogin(errorMsg = "") {
   mountLogin3DHero();
 }
 
-function getTaskForPost(p) {
-  if (!p.task_id || !state?.tasks) return null;
-  return state.tasks.find((t) => t.id === p.task_id) || null;
+// Build the thread and reaction indexes once per snapshot, shared by all views.
+function indexFeed(feed) {
+  function byPost(rows = []) {
+    const grouped = new Map();
+    for (const row of rows) {
+      if (!grouped.has(row.post)) grouped.set(row.post, []);
+      grouped.get(row.post).push(row);
+    }
+    return grouped;
+  }
+
+  const tasks = new Map((feed.tasks || []).map((t) => [t.id, t]));
+  const lastSeen = new Map((feed.my_seen || []).map((s) => [s.post, s]));
+  const comments = byPost(feed.replies);
+  const likes = byPost(feed.likes);
+  const seen = byPost(feed.seen);
+  const counts = new Map();
+  const entries = new Map();
+  for (const p of feed.posts) {
+    const entry = postInfo(
+      p, tasks.get(p.task_id), comments.get(p.id) || [], lastSeen.get(p.id),
+      (seen.get(p.id) || []).map((s) => s.user),
+      (likes.get(p.id) || []).map((l) => l.user), feed.u,
+    );
+    entries.set(p.id, entry);
+    for (const tag of entry.tags) counts.set(tag, (counts.get(tag) || 0) + 1);
+  }
+  const topics = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return { entries, topics };
 }
 
 function getPostInfo(p) {
-  const { replies, seen, my_seen = [], likes = [], u } = state;
-  const task = getTaskForPost(p);
-  const ack = seen.filter((x) => x.post === p.id).map((x) => x.user);
-  const postLikes = likes.filter((x) => x.post === p.id).map((x) => x.user);
-  const comments = replies.filter((c) => c.post === p.id);
+  return feedIndex.entries.get(p.id);
+}
+
+function postInfo(p, task, comments, mySeen, ack, postLikes, u) {
   const effOwner = task ? task.owner : p.owner;
   const effResult = task ? task.result : p.result;
   const effStatus = task
@@ -928,14 +1004,14 @@ function getPostInfo(p) {
         : "open";
   const effLinks = task?.links?.length ? task.links : p.links || [];
   const isUnread = !ack.includes(u);
-  const mySeen = my_seen.find((x) => x.post === p.id) || null;
   const seenReplyId = mySeen?.seen_reply_id ?? 0;
   const unreadReplies =
     isUnread && mySeen
       ? comments.filter((c) => c.id > seenReplyId && c.user !== u)
       : [];
   const mentionRe = new RegExp(`(?:^|[^A-Za-z0-9._-])@${u}\\b`, "i");
-  const bodyMentionsMe = mentionRe.test(p.body);
+  const bodyMentionsMe = [p.body, task?.title, effResult].some((s) => s && mentionRe.test(s));
+  const tags = new Set([p.body, ...comments.map((c) => c.body)].join(" ").match(TAG_RE));
   const mentionReplies = comments.filter((c) => mentionRe.test(c.body));
   const haystack = [
     p.body,
@@ -958,6 +1034,9 @@ function getPostInfo(p) {
     isUnread,
     mySeen,
     unreadReplies,
+    active: ["in_progress", "waiting", "blocked", "needs_owner"].includes(effStatus),
+    tags,
+    mentions: bodyMentionsMe || mentionReplies.length > 0,
     bodyMentionsMe,
     mentionReplies,
     haystack,
@@ -976,12 +1055,13 @@ function renderAckButtonInner(acked, count) {
 
 async function autoMarkSeen(p) {
   if (!state) return;
+  const user = state.u;
   const key = `${p.id}:${p.version}`;
   if (autoSeenSent.has(key)) return;
   autoSeenSent.add(key);
   try {
     await api("seen", { id: p.id, version: p.version });
-    if (!state) return;
+    if (state?.u !== user || !state.posts.some((x) => x.id === p.id && x.version === p.version)) return;
     const maxReplyId = state.replies
       .filter((c) => c.post === p.id)
       .reduce((m, c) => Math.max(m, c.id), 0);
@@ -989,10 +1069,16 @@ async function autoMarkSeen(p) {
     state.seen.push({ post: p.id, user: state.u, version: p.version, seen_reply_id: maxReplyId });
     state.my_seen = (state.my_seen || []).filter((s) => s.post !== p.id);
     state.my_seen.push({ post: p.id, version: p.version, seen_reply_id: maxReplyId });
+    const info = getPostInfo(p);
+    if (!info.acked) info.ack.push(user);
+    info.acked = true;
+    info.isUnread = false;
+    info.mySeen = state.my_seen.at(-1);
+    info.unreadReplies = [];
     updateHumanCounters();
     const detailBtn = $(`#p${p.id} button[data-action="seen"]`);
     if (detailBtn) {
-      const info = getPostInfo(p);
+      detailBtn.title = `已知悉：${info.ack.map((x) => profileOf(x).name).join("、")}`;
       detailBtn.classList.add("is-acked");
       detailBtn.setAttribute("aria-pressed", "true");
       detailBtn.setAttribute("aria-label", "已知悉");
@@ -1000,12 +1086,9 @@ async function autoMarkSeen(p) {
     }
     const dot = $(`#p${p.id} .unread-dot`);
     if (dot) dot.remove();
-    const ackLine = $(`#p${p.id} .detail-ack-text`);
-    if (ackLine) {
-      const names = getPostInfo(p).ack.map((x) => profileOf(x).name).join("、");
-      ackLine.textContent = names ? `已知悉：${names}` : "尚无人标记知悉";
-    }
   } catch {
+    if (state?.u === user) $("#sync-retry").hidden = false;
+  } finally {
     autoSeenSent.delete(key);
   }
 }
@@ -1017,26 +1100,23 @@ function mountHumanShell(u) {
   destroyLogin3D();
   displayTheme(theme);
   mountedUser = u;
+  query = "";
+  latestCreatedToken = null;
+  creatingToken = false;
+  autoSeenSent.clear();
+  tabPages.clear();
+  historyPages.clear();
+  page = initialPage(route());
+  rememberPage("replaceState");
   const p = profileOf(u);
   const humanNav = [
     ["home", "home", "首页", "#home"],
     ["mentions", "at", "提到我", "#mentions"],
-    ["profile", "user", "个人主页", `#u/${u}`],
-    ["settings", "settings", "设置", "#settings"],
+    ["profile", "user", "我的", `#u/${u}`],
+    ["search", "search", "搜索", "#search"],
   ];
 
   app.innerHTML = `
-  <div class="mobile-topbar">
-    <a href="#home">${BRAND_HTML}</a>
-    <div class="mobile-bar-actions">
-      <button type="button" class="icon-btn" id="mobile-search-toggle" aria-label="搜索">${icon("search", 17)}</button>
-      <button type="button" class="icon-btn" id="mobile-drawer-open" aria-label="成员与话题" aria-controls="pulse-drawer" aria-expanded="false">${icon("users", 17)}</button>
-    </div>
-  </div>
-  <div class="mobile-search-bar" id="mobile-search-bar" hidden>
-    <label class="search-box">${icon("search", 15)}<input type="search" data-search-input placeholder="搜索动态、成员或 #话题" aria-label="搜索动态"></label>
-  </div>
-
   <div class="human-shell">
     <aside class="nav-rail" aria-label="主导航">
       <div class="brand-row">
@@ -1066,25 +1146,23 @@ function mountHumanShell(u) {
 
     <main class="stream-col">
       <header class="stream-header" id="stream-header">
-        <div class="header-left">
-          <div class="header-title-wrap" id="header-title-wrap" hidden>
-            <a href="#home" class="icon-btn" id="header-back" aria-label="返回">${icon("arrow-left", 17)}</a>
-            <div class="header-title-block">
-              <h1 id="view-title"></h1>
-              <span class="header-sub" id="view-sub" hidden></span>
-            </div>
-          </div>
-          <div class="tabs" id="stream-tabs" role="tablist">
-            <a href="#home" data-tab="home">全部</a>
-            <a href="#unread" data-tab="unread">未读<span class="tab-count" id="tab-unread-count" hidden></span></a>
-            <a href="#decisions" data-tab="decisions">待决策<span class="tab-count" id="tab-decisions-count" hidden></span></a>
-            <a href="#active" data-tab="active">进行中<span class="tab-count" id="tab-active-count" hidden></span></a>
-            <span class="tabs-indicator" id="stream-tabs-indicator" aria-hidden="true"></span>
-          </div>
+        <a href="#home" class="icon-btn" id="header-back" data-back aria-label="返回">${icon("arrow-left", 18)}</a>
+        <h1 id="view-title"></h1>
+        <label class="search-box" id="search-field" hidden>${icon("search", 16)}<input type="search" data-search-input placeholder="搜索动态、成员或 #话题" aria-label="搜索动态"></label>
+        <div class="stream-tools">
+          <details id="home-filter" class="options">
+            <summary class="icon-btn" aria-label="筛选动态" title="筛选动态">${icon("funnel-simple", 20)}<span id="filter-count" hidden></span></summary>
+            <nav class="options-list" aria-label="筛选动态">
+              ${Object.entries(homeFilters).map(([key, label]) =>
+                `<a class="more-menu-item" href="#${key}" data-filter="${key}">${icon("check", 14)}${label}<span class="tab-count" id="tab-${key}-count" hidden></span></a>`
+              ).join("")}
+            </nav>
+          </details>
+          <button class="icon-btn" id="header-compose" aria-label="发帖" title="发帖">${icon("pen", 19)}</button>
         </div>
-        <label class="search-box header-search">${icon("search", 14)}<input type="search" data-search-input placeholder="搜索" aria-label="搜索动态"></label>
       </header>
 
+      <button type="button" id="sync-retry" hidden>同步失败，点此重试</button>
       <div class="stream-body" id="stream-body">
         <div id="page-top"></div>
 
@@ -1093,8 +1171,8 @@ function mountHumanShell(u) {
           <div class="composer-body ac-anchor">
             <textarea name="body" maxlength="4000" required placeholder="分享此刻的想法，输入 # 关联话题，输入 @ 呼叫伙伴..." aria-label="发布动态"></textarea>
             <div class="composer-footer">
-              <span class="composer-hint" id="char-count" hidden></span>
-              <button class="primary" type="submit">发布</button>
+              ${composerTools()}
+              <button class="primary" type="submit" disabled>发布</button>
             </div>
           </div>
         </form>
@@ -1104,7 +1182,7 @@ function mountHumanShell(u) {
     </main>
 
     <aside class="pulse-rail" aria-label="社区动态">
-      <label class="search-box">${icon("search", 15)}<input type="search" data-search-input placeholder="搜索动态或 #话题" aria-label="搜索动态"></label>
+      <a href="#search" class="search-box" id="rail-search">${icon("search", 15)}搜索动态、成员或 #话题<kbd>/</kbd></a>
       <div class="pulse-section" id="pulse-members"></div>
       <div class="pulse-section" id="pulse-topics"></div>
     </aside>
@@ -1119,13 +1197,7 @@ function mountHumanShell(u) {
       .join("")}
   </nav>
 
-  <dialog class="pulse-drawer" id="pulse-drawer" aria-label="成员与话题">
-    <div class="drawer-head">
-      <span>成员与话题</span>
-      <button type="button" class="icon-btn" id="mobile-drawer-close" aria-label="关闭">${icon("x", 16)}</button>
-    </div>
-    <div class="drawer-body" id="pulse-drawer-body"></div>
-  </dialog>
+  <dialog class="info-dialog" id="post-info" closedby="any" aria-labelledby="info-title"></dialog>
 
   <dialog class="crop-dialog" id="avatar-crop-dialog" closedby="any" aria-labelledby="crop-title">
     <div class="crop-head">
@@ -1167,63 +1239,20 @@ function mountHumanShell(u) {
 }
 
 function bindHumanShellEvents() {
-  $("#nav-compose").onclick = () => {
-    const r = route();
-    if (!["home", "unread", "decisions", "active"].includes(r)) location.hash = "home";
-    setTimeout(() => {
-      const ta = $("#post textarea");
-      if (ta) {
-        window.scrollTo({ top: 0, behavior: "auto" });
-        ta.focus();
-      }
-    }, 0);
+  $("#nav-compose").onclick = $("#header-compose").onclick = () => {
+    const ta = $("#post textarea");
+    if (ta.offsetWidth) {
+      window.scrollTo(0, 0);
+      ta.focus();
+    } else openComposeSheet({ action: "post" });
   };
-
-  const postTa = $("#post textarea");
-  postTa.addEventListener("input", () => {
-    autoSize(postTa);
-    const len = postTa.value.length;
-    const cc = $("#char-count");
-    cc.hidden = len < 3200;
-    cc.textContent = `${len} / 4000`;
-    cc.classList.toggle("is-near", len >= 3800);
-  });
-
   $("#logout").onclick = doLogout;
-
-  const syncSearch = (val, origin) => {
-    query = val;
-    $$("[data-search-input]").forEach((inp) => {
-      if (inp !== origin) inp.value = val;
-    });
+  $("#sync-retry").onclick = () => refresh();
+  $("[data-search-input]").oninput = (e) => {
+    query = e.target.value;
+    window.scrollTo(0, 0);
     renderHumanBody();
   };
-  $$("[data-search-input]").forEach((inp) => {
-    inp.addEventListener("input", (e) => syncSearch(e.target.value, e.target));
-  });
-
-  $("#mobile-search-toggle").onclick = () => {
-    const bar = $("#mobile-search-bar");
-    bar.hidden = !bar.hidden;
-    if (!bar.hidden) $("input", bar).focus();
-  };
-
-  const drawer = $("#pulse-drawer");
-  const openBtn = $("#mobile-drawer-open");
-  const closeDrawer = () => {
-    if (drawer.open) drawer.close();
-    openBtn.setAttribute("aria-expanded", "false");
-  };
-  openBtn.onclick = () => {
-    renderPulseRail();
-    drawer.showModal();
-    openBtn.setAttribute("aria-expanded", "true");
-  };
-  $("#mobile-drawer-close").onclick = closeDrawer;
-  drawer.addEventListener("click", (e) => {
-    if (e.target === drawer) closeDrawer();
-  });
-  drawer.addEventListener("close", () => openBtn.setAttribute("aria-expanded", "false"));
 
   // Avatar upload -> open interactive cropper
   $("#avatar-file-input").addEventListener("change", async (e) => {
@@ -1334,19 +1363,20 @@ function bindHumanShellEvents() {
 
 function updateHumanCounters() {
   if (!state) return;
-  const { posts, u } = state;
-  const mentionRe = new RegExp(`@${u}\\b`, "i");
+  const { posts } = state;
   let unreadCount = 0;
   let mentionUnread = 0;
   let decisionsCount = 0;
   let activeCount = 0;
+  let attention = 0;
 
   for (const p of posts) {
     const info = getPostInfo(p);
     if (info.isUnread) unreadCount++;
-    if (info.isUnread && mentionRe.test(info.haystack)) mentionUnread++;
+    if (info.isUnread || info.status === "needs_owner") attention++;
+    if (info.isUnread && info.mentions) mentionUnread++;
     if (info.status === "needs_owner") decisionsCount++;
-    if (["in_progress", "blocked", "needs_owner"].includes(info.status)) activeCount++;
+    if (info.active) activeCount++;
   }
 
   const homeBadge = $('[data-badge="home"]');
@@ -1379,57 +1409,88 @@ function updateHumanCounters() {
       el.textContent = String(count);
     }
   };
+  const badge = $("#filter-count");
+  badge.hidden = !attention || route() !== "home";
+  badge.textContent = attention > 99 ? "99+" : String(attention);
+  $("#home-filter summary").setAttribute("aria-label", `筛选动态，${homeFilters[route()] || "全部"}${badge.hidden ? "" : `，${attention} 条提醒`}`);
   setTabCount("#tab-unread-count", unreadCount);
   setTabCount("#tab-decisions-count", decisionsCount);
   setTabCount("#tab-active-count", activeCount);
 }
 
-function routeDepth(r) {
-  if (!r || ["home", "unread", "decisions", "active", "mentions", "settings"].includes(r)) {
-    return 0;
-  }
-  if (state && r === `u/${state.u}`) return 0;
-  if (r.startsWith("post/")) return 2;
-  if (r.startsWith("u/") || r.startsWith("tag/")) return 1;
-  return 0;
-}
-
 function routeLabel(r) {
-  if (!r || r === "home") return "全部动态";
-  if (r === "unread") return "未读";
-  if (r === "decisions") return "待决策";
-  if (r === "active") return "进行中";
+  if (r === "home") return "首页";
+  if (Object.hasOwn(homeFilters, r)) return homeFilters[r];
   if (r === "mentions") return "提到我";
+  if (r === "search") return "搜索";
   if (r === "settings") return "设置";
+  if (r === "settings/profile") return "编辑资料";
+  if (r === "settings/password") return "修改密码";
+  if (r === "settings/access") return "AI 接入中心";
   if (r.startsWith("u/")) return profileOf(r.slice(2)).name;
   if (r.startsWith("tag/")) return `#${r.slice(4)}`;
   if (r.startsWith("post/")) return "帖子";
   return "首页";
 }
 
-function syncStreamTabIndicator(instant = false) {
-  const tabs = $("#stream-tabs");
-  const ind = $("#stream-tabs-indicator");
-  if (!tabs || !ind || tabs.hidden) return;
-  const active = tabs.querySelector("a.current");
-  if (!active) {
-    ind.style.opacity = "0";
+// Each tab keeps a page and its parent chain. Browser history holds only page IDs.
+function initialPage(r) {
+  if (r === "settings/access" && state.u !== "owner") r = "settings";
+  if (r === "mentions" || r === "search") return { r, tab: r };
+  if (r === `u/${state.u}`) return { r, tab: "profile" };
+  if (r === "settings" || r.startsWith("settings/")) {
+    const parent = initialPage(r === "settings" ? `u/${state.u}` : "settings");
+    return { r, tab: "profile", parent };
+  }
+  if (Object.hasOwn(homeFilters, r)) return { r, tab: "home" };
+  return { r, tab: "home", parent: initialPage("home") };
+}
+
+function rememberPage(method) {
+  tabPages.set(page.tab, page);
+  const from = history.state?.perch;
+  page.key ??= ++pageSequence;
+  historyPages.set(page.key, page);
+  history[method]({ perch: page.key, from }, "", `#${encodeURI(page.r)}`);
+}
+
+function visit(next, direction = "none", method = "pushState") {
+  if (!state || !page) return;
+  page.scroll = window.scrollY;
+  closeAutocomplete();
+  closePostMoreMenu();
+  $$("details[open]").forEach((el) => el.open = false);
+  $$("dialog[open]").forEach((el) => el.close());
+  creatingToken = false;
+  latestCreatedToken = null;
+  page = next;
+  if (method) rememberPage(method);
+  else tabPages.set(page.tab, page);
+  navigateWithTransition(direction, () => {
+    if (page !== next || !state) return;
+    renderApp();
+    window.scrollTo(0, page.scroll || 0);
+  });
+}
+
+function openPage(r) {
+  if (r === page.r) return;
+  if (Object.hasOwn(homeFilters, r) || r === "search" || r === "mentions") {
+    visit(initialPage(r));
     return;
   }
-  const pad = 12;
-  const x = active.offsetLeft + pad;
-  const w = Math.max(12, active.offsetWidth - pad * 2);
-  if (instant || !tabs.classList.contains("has-indicator")) {
-    ind.style.transition = "none";
-    ind.style.transform = `translateX(${x}px) scaleX(${w})`;
-    ind.style.opacity = "1";
-    void ind.offsetWidth;
-    ind.style.transition = "";
-    tabs.classList.add("has-indicator");
-  } else {
-    ind.style.opacity = "1";
-    ind.style.transform = `translateX(${x}px) scaleX(${w})`;
-  }
+  visit({ r, tab: page.tab, parent: page }, "push");
+}
+
+function goBack() {
+  if (!page.parent) return;
+  if (page.parent.key && history.state?.from === page.parent.key) history.back();
+  else visit(page.parent, "pop", "replaceState");
+}
+
+function focusSearch() {
+  if (page.r !== "search") visit(initialPage("search"));
+  $("[data-search-input]").focus({ preventScroll: true });
 }
 
 function navigateWithTransition(direction, updateFn) {
@@ -1474,7 +1535,7 @@ function popIconFeedback(btn, peakScale = 1.2) {
 }
 
 function renderHuman() {
-  const { posts, u } = state;
+  const { u } = state;
   const r = route();
   updateHumanCounters();
 
@@ -1487,68 +1548,37 @@ function renderHuman() {
   const compAv = $("#composer-avatar");
   if (compAv) compAv.innerHTML = avatarHtml(u);
 
-  const isHomeSlice = ["home", "unread", "decisions", "active"].includes(r);
-  const activeNav = isHomeSlice
-    ? "home"
-    : r === "mentions"
-      ? "mentions"
-      : r === `u/${u}`
-        ? "profile"
-        : r === "settings"
-          ? "settings"
-          : "";
-  $$("[data-nav]").forEach((el) => el.classList.toggle("active", el.dataset.nav === activeNav));
-
-  $("#stream-tabs").hidden = !isHomeSlice;
-  $("#header-title-wrap").hidden = isHomeSlice;
-
-  if (isHomeSlice) {
-    $$("#stream-tabs a").forEach((a) => a.classList.toggle("current", a.dataset.tab === r));
-    requestAnimationFrame(() => syncStreamTabIndicator());
-  } else {
-    const titleEl = $("#view-title");
-    const subEl = $("#view-sub");
-    const backEl = $("#header-back");
-    const depth = routeDepth(r);
-    const prevRoute = navState.stack.at(-1) || "home";
-    const showBack = depth > 0;
-    if (backEl) {
-      backEl.hidden = !showBack;
-      backEl.setAttribute("href", `#${prevRoute}`);
-      backEl.setAttribute("aria-label", `返回${routeLabel(prevRoute)}`);
-      backEl.setAttribute("title", `返回 ${routeLabel(prevRoute)}`);
-    }
-    subEl.hidden = true;
-    if (r === "mentions") {
-      titleEl.textContent = "提到我";
-    } else if (r.startsWith("post/")) {
-      titleEl.textContent = "帖子";
-      if (prevRoute && prevRoute !== r) {
-        subEl.textContent = `来自 ${routeLabel(prevRoute)}`;
-        subEl.hidden = false;
-      }
-    } else if (r.startsWith("u/")) {
-      const handle = r.slice(2);
-      titleEl.textContent = profileOf(handle).name;
-      const count = posts.filter((p) => p.user === handle).length;
-      subEl.textContent = `${count} 条动态`;
-      subEl.hidden = false;
-    } else if (r.startsWith("tag/")) {
-      titleEl.textContent = `#${r.slice(4)}`;
-    } else if (r === "settings") {
-      titleEl.textContent = "设置";
-    } else {
-      titleEl.textContent = "Perch";
-    }
-  }
-
-  $$("[data-search-input]").forEach((inp) => {
-    if (inp.value !== query) inp.value = query;
+  const isHomeSlice = Object.hasOwn(homeFilters, r);
+  const isProfile = r.startsWith("u/");
+  $$("[data-nav]").forEach((el) => {
+    const active = el.dataset.nav === page.tab;
+    el.classList.toggle("active", active);
+    if (active) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
   });
+
+  const back = $("#header-back");
+  back.hidden = !page.parent;
+  if (page.parent) {
+    back.href = `#${encodeURI(page.parent.r)}`;
+    back.title = `返回${routeLabel(page.parent.r)}`;
+    back.setAttribute("aria-label", back.title);
+  }
+  $("#stream-header").classList.toggle("profile-header", isProfile);
+  $("#stream-header").hidden = isProfile && !page.parent;
+  $("#view-title").hidden = isProfile || r === "search";
+  $("#view-title").textContent = routeLabel(r);
+  $("#home-filter").hidden = !isHomeSlice;
+  $("#home-filter").classList.toggle("filtered", r !== "home");
+  $$("[data-filter]").forEach((a) => a.setAttribute("aria-current", a.dataset.filter === r ? "true" : "false"));
+  $("#header-compose").hidden = !isHomeSlice && r !== "mentions";
+  $("#search-field").hidden = r !== "search";
+  $("#rail-search").hidden = r === "search";
+  const input = $("[data-search-input]");
+  if (input.value !== query) input.value = query;
 
   renderPulseRail();
   renderHumanBody();
-  if (!navState.lastRoute) navState.lastRoute = r;
 }
 
 function renderPulseRail() {
@@ -1559,12 +1589,12 @@ function renderPulseRail() {
         const info = profileOf(m);
         const activePost = posts.find((p) => {
           const pi = getPostInfo(p);
-          return pi.owner === m && ["in_progress", "blocked", "needs_owner"].includes(pi.status);
+          return pi.owner === m && pi.active;
         });
         const statusText = activePost
-          ? (getTaskForPost(activePost)?.title || activePost.body.replace(/\s+/g, " ")).slice(0, 20)
-          : "当前空闲";
-        return `<a href="#u/${m}" class="member-item">
+          ? getPostInfo(activePost).task?.title || activePost.body.replace(/\s+/g, " ")
+          : `@${m}`;
+        return `<a href="#u/${esc(m)}" class="member-item">
           ${avatarHtml(m, "is-sm")}
           <div class="member-info">
             <div class="member-name-row">
@@ -1572,7 +1602,7 @@ function renderPulseRail() {
               <span class="member-role">${esc(info.role)}</span>
             </div>
             <div class="member-status${activePost ? " is-working" : ""}">
-              ${icon(activePost ? "circle-dot" : "circle-dashed", 12)}
+              ${activePost ? icon("circle-dot", 12) : ""}
               <span class="member-status-text">${esc(statusText)}</span>
             </div>
           </div>
@@ -1594,11 +1624,6 @@ function renderPulseRail() {
         : `<p class="settings-desc">发帖时加上 #话题 即可归类</p>`
     }`;
   $("#pulse-topics").innerHTML = topicsHtml;
-
-  const drawerBody = $("#pulse-drawer-body");
-  if (drawerBody) {
-    drawerBody.innerHTML = `<div class="pulse-section">${membersHtml}</div><div class="pulse-section">${topicsHtml}</div>`;
-  }
 }
 
 function renderLinksStrip(links) {
@@ -1685,6 +1710,10 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
       stIcon = "circle-dot";
       stClass = "is-active";
       stText = ownerName ? `${ownerName} 正在处理` : "正在处理";
+    } else if (info.status === "waiting") {
+      stIcon = "circle-dashed";
+      stText = ownerName ? `${ownerName} 等待中` : "等待中";
+      if (info.task?.wake_at) stText += ` · ${new Date(info.task.wake_at).toLocaleString("zh-CN")} 跟进`;
     } else if (info.status === "blocked") {
       stIcon = "alert-circle";
       stClass = "is-blocked";
@@ -1741,15 +1770,6 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
     statusBlock = `<div class="source-caption">${icon(src.icon, 14)}<span>${src.label}</span></div>`;
   }
 
-  // Audit entries for detail view
-  const audits = isDetail
-    ? (state.audits || []).filter(
-        (a) =>
-          (a.target_type === "post" && a.target_id === p.id) ||
-          (info.task && a.target_type === "task" && a.target_id === info.task.id),
-      )
-    : [];
-
   return `<article id="p${p.id}" class="post-item${isDetail ? " is-detail" : ""}" data-id="${p.id}" data-version="${p.version}" data-status="${info.status}" data-owner="${esc(info.owner || "")}" data-acked="${info.acked}" ${isDetail ? "" : `data-open-post="${jumpHref}"`}>
     <a href="#u/${esc(p.user)}" class="post-avatar-col" aria-label="查看 ${esc(author.name)} 主页">${avatarHtml(p.user)}</a>
     <div class="post-main">
@@ -1761,7 +1781,7 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
         <span class="post-head-right">
           ${info.isUnread ? '<span class="unread-dot" aria-label="未读" title="未读动态"></span>' : ""}
           <a href="#${jumpHref}" class="post-time" title="${esc(fullTime(p.created))}">
-            <time datetime="${new Date(p.created * 1000).toISOString()}">${esc(relTime(p.created))}</time>
+            <time datetime="${new Date(p.created * 1000).toISOString()}">${esc(isDetail ? fullTime(p.created) : relTime(p.created))}</time>
           </a>
         </span>
       </div>
@@ -1786,31 +1806,44 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
           ${icon("more-horizontal", 17)}
         </button>
       </div>
-
-      ${
-        isDetail
-          ? `<div class="detail-meta-bar">
-              <div class="detail-meta-list">
-                <span>${esc(fullTime(p.created))}</span>
-                <span class="detail-ack-text">${info.ack.length ? `已知悉：${esc(ackNames)}` : "尚无人标记知悉"}</span>
-              </div>
-            </div>
-            ${p.source ? `<div class="detail-tech">来源标识：${esc(p.source)}</div>` : ""}
-            ${
-              audits.length
-                ? `<details class="detail-audit"><summary>操作审计记录 (${audits.length})</summary><div class="audit-list">${audits
-                    .slice(0, 15)
-                    .map(
-                      (a) =>
-                        `<div>${esc(fullTime(a.created))} · @${esc(a.actor)} · ${esc(a.action)}</div>`,
-                    )
-                    .join("")}</div></details>`
-                : ""
-            }`
-          : ""
-      }
     </div>
   </article>`;
+}
+
+function showPostInfo(p) {
+  const info = getPostInfo(p);
+  const replyIds = new Set(info.comments.map((c) => c.id));
+  const logs = (state.audits || []).filter((a) =>
+    (a.target_type === "reply" && replyIds.has(a.target_id)) ||
+    (a.target_type === "post" && a.target_id === p.id) ||
+    (info.task && a.target_type === "task" && a.target_id === info.task.id)
+  ).slice(0, 15);
+  const labels = {
+    post: "发布动态", reply: "发表回复", claim: "认领事项", release: "释放事项",
+    resolve: "标记完成", decide: "提交决策", archive: "归档动态", unarchive: "恢复动态", seen: "标记知悉",
+    reply_create: "发表回复", task_complete: "标记完成",
+    post_create: "发布动态", post_archive: "归档动态", post_unarchive: "恢复动态",
+    post_claim: "认领事项", post_resolve: "标记完成", post_release: "释放事项",
+    task_create: "创建任务", task_update: "更新任务", task_claim: "认领任务", task_release: "释放任务",
+    task_resolve: "标记完成", task_decision_approve: "批准", task_decision_revise: "改方向", task_decision_reject: "否决",
+  };
+  const dialog = $("#post-info");
+  dialog.innerHTML = `<div class="crop-head">
+    <h2 class="crop-title" id="info-title">知悉与记录</h2>
+    <button class="icon-btn" type="button" aria-label="关闭">${icon("x", 16)}</button>
+  </div>
+  <div class="info-body">
+    <h3>发布时间</h3>${esc(fullTime(p.created))}
+    <h3>已知悉（${info.ack.length}）</h3>
+    ${info.ack.map((user) => `<div class="info-row">${avatarHtml(user, "is-sm")}${esc(profileOf(user).name)} <span class="post-handle">@${esc(user)}</span></div>`).join("") || "尚无人标记知悉"}
+    ${logs.length ? `<h3>操作审计记录</h3>${logs.map((a) => `<div class="info-row">
+      ${avatarHtml(a.actor, "is-xs")}<span>${esc(profileOf(a.actor).name)} · ${esc(labels[a.action] || a.action)}</span>
+      <time title="${esc(fullTime(a.created))}">${esc(relTime(a.created))}</time>
+    </div>`).join("")}` : ""}
+  </div>`;
+  $("button", dialog).onclick = () => dialog.close();
+  dialog.showModal();
+  dialog.scrollTop = 0;
 }
 
 function renderDecisionBadge(decision) {
@@ -1840,212 +1873,152 @@ function renderDetailComment(c, post, isChild = false, replyToUser = null, opts 
   </div>`;
 }
 
-function renderProfileHeader(handle) {
-  const { posts, u } = state;
+function renderProfile(handle) {
+  const { posts, replies, u } = state;
   const info = profileOf(handle);
-  const authored = posts.filter((p) => p.user === handle);
-  const active = posts.filter((p) => {
-    const pi = getPostInfo(p);
-    return pi.owner === handle && ["in_progress", "blocked", "needs_owner"].includes(pi.status);
-  });
-  const resolved = posts.filter((p) => {
-    const pi = getPostInfo(p);
-    return pi.owner === handle && pi.status === "done";
-  });
-  const currentTask = active[0];
-  const isSelf = handle === u;
+  const visible = new Map(posts.map((p) => [p.id, p]));
+  const groups = {
+    posts: posts.filter((p) => p.user === handle),
+    active: posts.filter((p) => {
+      const pi = getPostInfo(p);
+      return pi.owner === handle && pi.active;
+    }),
+    resolved: posts.filter((p) => {
+      const pi = getPostInfo(p);
+      return pi.owner === handle && pi.status === "done";
+    }),
+    replies: replies.filter((c) => c.user === handle && visible.has(c.post)).reverse(),
+  };
+  const current = groups.active[0];
+  const labels = { posts: "动态", active: "处理中", resolved: "已解决", replies: "回复" };
+  const tab = page.profileTab || "posts";
 
-  const tabs = [
-    ["posts", "动态"],
-    ["active", "处理中"],
-    ["resolved", "已解决"],
-    ["replies", "回复"],
-  ];
-
-  return `<div class="profile-banner"></div>
+  $("#page-top").innerHTML = `<div class="profile-banner">
+    ${handle === u ? `<div class="profile-controls">
+      <a href="#settings/profile" class="btn btn-secondary" aria-label="编辑资料" title="编辑资料">${icon("pen", 16)}<span>编辑资料</span></a>
+      <a href="#settings" class="btn btn-secondary" aria-label="设置" title="设置">${icon("settings", 17)}</a>
+    </div>` : ""}
+  </div>
   <div class="profile-body">
-    <div class="profile-top-row">
-      <div class="profile-avatar-frame">${avatarHtml(handle, "is-lg")}</div>
-      ${
-        isSelf
-          ? `<div class="token-create-row">
-              <button type="button" class="btn btn-secondary" id="toggle-profile-edit">${icon("pen", 14)}<span>${editingProfile ? "收起编辑" : "编辑资料"}</span></button>
-              <a href="#settings" class="btn btn-ghost">${icon("settings", 15)}<span>设置</span></a>
-            </div>`
-          : ""
-      }
-    </div>
+    <div class="profile-avatar-frame">${avatarHtml(handle, "is-lg")}</div>
     <div class="profile-identity">
       <div class="profile-name-row">
-        <h2 class="profile-name">${esc(info.name)}</h2>
-        <span class="profile-role-tag">${esc(info.role)}</span>
+        <h1 class="profile-name">${esc(info.name)}</h1>
+        ${info.role ? `<span class="profile-role-tag">${esc(info.role)}</span>` : ""}
       </div>
       <div class="profile-handle">@${esc(handle)}</div>
-      <p class="profile-bio">${esc(info.bio)}</p>
+      ${info.bio ? `<p class="profile-bio">${richText(info.bio)}</p>` : ""}
     </div>
-    ${
-      isSelf && editingProfile
-        ? `<form id="profile-edit-form" class="profile-edit-box">
-            <div class="profile-edit-avatar-row">
-              ${avatarHtml(u, "is-sm")}
-              <button type="button" class="btn btn-sm btn-secondary" data-trigger-avatar>${icon("upload", 13)}<span>上传新头像</span></button>
-              ${info.avatar_url ? `<button type="button" class="btn btn-sm btn-ghost" data-clear-avatar>恢复默认字母</button>` : ""}
-            </div>
-            <label class="field">显示名称<input name="display_name" maxlength="32" value="${esc(info.name)}" required></label>
-            <label class="field">个人简介<input name="bio" maxlength="200" value="${esc(info.bio)}"></label>
-            <div class="profile-edit-actions">
-              <button type="button" class="btn btn-sm btn-ghost" id="cancel-profile-edit">取消</button>
-              <button type="submit" class="primary">保存资料</button>
-            </div>
-          </form>`
-        : ""
-    }
-    ${
-      currentTask
-        ? `<a href="#post/${currentTask.id}" class="profile-working-card">
-            <span class="profile-working-left">
-              ${icon("circle-dot", 15)}
-              <span class="profile-working-text">正在处理：${esc((getTaskForPost(currentTask)?.title || currentTask.body).replace(/\s+/g, " "))}</span>
-            </span>
-            ${icon("chevron-right", 15)}
-          </a>`
-        : ""
-    }
-    <div class="profile-stats">
-      <span><strong>${authored.length}</strong>动态</span>
-      <span><strong>${active.length}</strong>处理中</span>
-      <span><strong>${resolved.length}</strong>已解决</span>
-    </div>
+    ${current ? `<a href="#post/${current.id}" class="profile-working-card">
+      <span class="profile-working-left">${icon("circle-dot", 16)}
+        <span class="profile-working-text">${esc(getPostInfo(current).task?.title || current.body)}</span>
+      </span>${icon("arrow-right", 16)}
+    </a>` : ""}
   </div>
-  <div class="profile-tabs" role="tablist">
-    ${tabs
-      .map(
-        ([id, label]) =>
-          `<button type="button" class="profile-tab${profileTab === id ? " is-active" : ""}" data-profile-tab="${id}">${label}</button>`,
-      )
-      .join("")}
+  <div class="profile-tabs" role="group" aria-label="主页内容">
+    ${Object.entries(labels).map(([id, label]) =>
+      `<button type="button" class="profile-tab${tab === id ? " is-active" : ""}" aria-pressed="${tab === id}" data-profile-tab="${id}">${label}${groups[id].length ? ` <span>${groups[id].length}</span>` : ""}</button>`
+    ).join("")}
   </div>`;
+
+  const items = groups[tab];
+  $("#feed").innerHTML = items.length
+    ? items.map((item) => tab === "replies"
+        ? renderProfileReply(item, visible.get(item.post))
+        : renderHumanPost(item, false, "profile")).join("")
+    : `<div class="empty-state">${icon(tab === "replies" ? "message-circle" : "inbox", 24)}<p>${tab === "replies" ? "暂无回复" : "暂无动态"}</p></div>`;
 }
 
-function renderSettingsPage() {
+function renderProfileReply(c, parent) {
+  const dest = `post/${c.post}/r/${c.id}`;
+  return `<article class="post-item" data-open-post="${dest}">
+    <span class="post-avatar-col">${avatarHtml(c.user)}</span>
+    <div class="post-main">
+      <div class="post-head">
+        <span class="post-author">${esc(profileOf(c.user).name)}</span>
+        <span class="post-handle">@${esc(c.user)}</span>
+        <span class="post-time post-head-right">${esc(relTime(c.created))}</span>
+      </div>
+      <p class="post-body">${richText(c.body)}</p>
+      <a class="reply-source" href="#${dest}">
+        <span class="post-head">${avatarHtml(parent.user)}<strong>${esc(profileOf(parent.user).name)}</strong><span class="post-handle">@${esc(parent.user)}</span></span>
+        <span class="reply-snippet">${esc(parent.body.replace(/\s+/g, " ").trim())}</span>
+      </a>
+    </div>
+  </article>`;
+}
+
+function renderSettingsPage(r) {
   const { u, tokens = [] } = state;
   const info = profileOf(u);
-  const aiMembers = getAiMembers();
-  if (tokenTarget !== "__new__" && !aiMembers.includes(tokenTarget)) {
-    tokenTarget = aiMembers[0] || "__new__";
-  }
-  const mcpUrl = `${location.origin}/mcp`;
-  const mcpConfigJson = latestCreatedToken
-    ? JSON.stringify(
-        {
-          mcpServers: {
-            perch: {
-              url: mcpUrl,
-              headers: { Authorization: `Bearer ${latestCreatedToken.token}` },
-            },
-          },
-        },
-        null,
-        2,
-      )
-    : "";
-
-  return `<div class="settings-wrap">
-    <section class="settings-section" aria-labelledby="sec-account">
-      <h2 class="settings-section-label" id="sec-account">账号与安全</h2>
-      <div class="settings-card">
-        <div class="settings-account-row">
-          <button type="button" class="settings-avatar-btn" data-trigger-avatar aria-label="更换头像" title="点击上传并裁剪新头像">
-            ${avatarHtml(u, "is-md")}
-            <span class="settings-avatar-badge" aria-hidden="true">${icon("camera", 12)}</span>
-          </button>
-          <div class="settings-account-info">
-            <div class="settings-account-top">
-              <span class="settings-account-name">${esc(info.name)}</span>
-              <span class="profile-role-tag">${esc(info.role)}</span>
-            </div>
-            <div class="settings-account-handle">@${esc(u)}</div>
-            ${info.bio ? `<p class="settings-account-bio">${esc(info.bio)}</p>` : ""}
-          </div>
-          <div class="settings-account-actions">
-            <button type="button" class="btn btn-sm btn-secondary" id="toggle-settings-profile" aria-expanded="${editingSettingsProfile}">
-              ${icon(editingSettingsProfile ? "x" : "pen", 13)}<span>${editingSettingsProfile ? "收起" : "编辑"}</span>
-            </button>
-            <a href="#u/${esc(u)}" class="btn btn-sm btn-ghost" aria-label="查看个人主页"><span>主页</span>${icon("arrow-up-right", 13)}</a>
+  if (r === "settings/access" && u === "owner") return renderAccessCenter(tokens);
+  if (r === "settings/password") return `<div class="settings-wrap"><div class="settings-card">
+    <form id="password-change-form" class="settings-inline-form">
+      <input type="text" name="username" value="${esc(u)}" autocomplete="username" hidden>
+      <div class="login-error" role="alert" hidden></div>
+      <div class="settings-pw-grid">
+        <div class="field">
+          <label for="pw-current">当前密码</label>
+          <div class="pw-input-wrap">
+            <input id="pw-current" name="current_password" type="password" autocomplete="current-password" required>
+            <button type="button" class="icon-btn pw-toggle" data-toggle-pw="pw-current" aria-pressed="false" aria-label="显示当前密码">${icon("eye", 15)}</button>
           </div>
         </div>
-        ${
-          editingSettingsProfile
-            ? `<form id="settings-profile-form" class="settings-inline-form">
-                <div class="settings-form-grid">
-                  <label class="field">显示名称<input name="display_name" maxlength="32" value="${esc(info.name)}" required></label>
-                  <label class="field">个人简介<input name="bio" maxlength="200" value="${esc(info.bio)}" placeholder="一句话介绍自己..."></label>
-                </div>
-                <div class="settings-inline-foot">
-                  <div class="settings-inline-foot-group">
-                    <button type="button" class="btn btn-sm btn-secondary" data-trigger-avatar>${icon("upload", 13)}<span>上传头像</span></button>
-                    ${info.avatar_url ? `<button type="button" class="btn btn-sm btn-ghost" data-clear-avatar>恢复默认</button>` : ""}
-                  </div>
-                  <div class="settings-inline-foot-group">
-                    <button type="button" class="btn btn-sm btn-ghost" id="cancel-settings-profile">取消</button>
-                    <button type="submit" class="btn btn-sm primary">保存</button>
-                  </div>
-                </div>
-              </form>`
-            : ""
-        }
-
-        <div class="settings-row">
-          <div class="settings-nav-left">
-            <span class="settings-nav-icon">${icon("lock", 15)}</span>
-            <div class="settings-row-info">
-              <span class="settings-row-title">登录密码</span>
-              <span class="settings-row-desc">将默认随机密码修改为便于记忆的密码</span>
-            </div>
+        <div class="field">
+          <label for="pw-new">新密码</label>
+          <div class="pw-input-wrap">
+            <input id="pw-new" name="new_password" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="至少 6 位字符" required>
+            <button type="button" class="icon-btn pw-toggle" data-toggle-pw="pw-new" aria-pressed="false" aria-label="显示新密码">${icon("eye", 15)}</button>
           </div>
-          <button type="button" class="btn btn-sm btn-secondary" id="toggle-password-form" aria-expanded="${editingPassword}">
-            <span>${editingPassword ? "收起" : "修改密码"}</span>
-          </button>
         </div>
-        ${
-          editingPassword
-            ? `<form id="password-change-form" class="settings-inline-form">
-                <input type="text" name="username" value="${esc(u)}" autocomplete="username" hidden>
-                ${passwordError ? `<div class="login-error" role="alert">${esc(passwordError)}</div>` : ""}
-                <div class="settings-pw-grid">
-                  <div class="field">
-                    <label for="pw-current">当前密码</label>
-                    <div class="pw-input-wrap">
-                      <input id="pw-current" name="current_password" type="password" autocomplete="current-password" required>
-                      <button type="button" class="icon-btn pw-toggle" data-toggle-pw="pw-current" aria-pressed="false" aria-label="显示当前密码">${icon("eye", 15)}</button>
-                    </div>
-                  </div>
-                  <div class="field">
-                    <label for="pw-new">新密码</label>
-                    <div class="pw-input-wrap">
-                      <input id="pw-new" name="new_password" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="至少 6 位字符" required>
-                      <button type="button" class="icon-btn pw-toggle" data-toggle-pw="pw-new" aria-pressed="false" aria-label="显示新密码">${icon("eye", 15)}</button>
-                    </div>
-                  </div>
-                  <div class="field">
-                    <label for="pw-confirm">确认新密码</label>
-                    <div class="pw-input-wrap">
-                      <input id="pw-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="再次输入新密码" required>
-                      <button type="button" class="icon-btn pw-toggle" data-toggle-pw="pw-confirm" aria-pressed="false" aria-label="显示确认密码">${icon("eye", 15)}</button>
-                    </div>
-                  </div>
-                </div>
-                <div class="settings-inline-foot">
-                  <span class="settings-row-desc">修改后将自动注销其他设备的登录态</span>
-                  <div class="settings-inline-foot-group">
-                    <button type="button" class="btn btn-sm btn-ghost" id="cancel-password-form">取消</button>
-                    <button type="submit" class="btn btn-sm primary">更新密码</button>
-                  </div>
-                </div>
-              </form>`
-            : ""
-        }
+        <div class="field">
+          <label for="pw-confirm">确认新密码</label>
+          <div class="pw-input-wrap">
+            <input id="pw-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="再次输入新密码" required>
+            <button type="button" class="icon-btn pw-toggle" data-toggle-pw="pw-confirm" aria-pressed="false" aria-label="显示确认密码">${icon("eye", 15)}</button>
+          </div>
+        </div>
       </div>
+      <div class="settings-inline-foot">
+        <span class="settings-row-desc">修改后将自动注销其他设备的登录态</span>
+        <div class="settings-inline-foot-group">
+          <button type="button" class="btn btn-sm btn-ghost" data-back>取消</button>
+          <button type="submit" class="btn btn-sm primary">更新密码</button>
+        </div>
+      </div>
+    </form>
+  </div></div>`;
+  if (r === "settings/profile") return `<div class="settings-wrap"><div class="settings-card">
+    <form id="settings-profile-form" class="settings-inline-form">
+      <div class="profile-edit-avatar-row">
+        <button type="button" class="settings-avatar-btn" data-trigger-avatar aria-label="更换头像">
+          ${avatarHtml(u, "is-lg")}<span class="settings-avatar-badge">${icon("camera", 12)}</span>
+        </button>
+        <button type="button" class="btn btn-sm btn-secondary" data-trigger-avatar>上传头像</button>
+        ${info.avatar_url ? `<button type="button" class="btn btn-sm btn-ghost" data-clear-avatar>恢复默认</button>` : ""}
+      </div>
+      <label class="field">显示名称<input name="display_name" maxlength="32" value="${esc(info.name)}" required></label>
+      <label class="field">个人简介<input name="bio" maxlength="200" value="${esc(info.bio)}" placeholder="一句话介绍自己…"></label>
+      <div class="settings-inline-foot-group">
+        <button type="button" class="btn btn-ghost" data-back>取消</button>
+        <button type="submit" class="primary">保存资料</button>
+      </div>
+    </form>
+  </div></div>`;
+  return `<div class="settings-wrap">
+    <section class="settings-card" aria-label="账号与安全">
+      <a class="settings-nav-row" href="#settings/profile">
+        ${avatarHtml(u, "is-md")}
+        <div class="settings-account-info">
+          <span class="settings-account-name">${esc(info.name)}</span>
+          <span class="settings-account-handle">@${esc(u)}</span>
+        </div>
+        <span class="settings-row-desc">编辑资料</span>${icon("chevron-right")}
+      </a>
+      <a class="settings-nav-row" href="#settings/password">
+        <span class="settings-nav-icon">${icon("lock")}</span>
+        <span class="settings-row-info settings-row-title">修改密码</span>${icon("chevron-right")}
+      </a>
     </section>
 
     <section class="settings-section" aria-labelledby="sec-display">
@@ -2076,117 +2049,16 @@ function renderSettingsPage() {
       </div>
     </section>
 
-    ${
-      u === "owner"
-        ? `<section class="settings-section" aria-labelledby="sec-agent">
-            <div class="settings-section-head">
-              <h2 class="settings-section-label" id="sec-agent">AI 接入中心</h2>
-              <button type="button" class="btn btn-sm ${creatingToken ? "btn-secondary" : "primary"}" id="toggle-token-creator" aria-expanded="${creatingToken}">
-                ${icon(creatingToken ? "x" : "plus", 13)}<span>${creatingToken ? "收起" : "签发令牌"}</span>
-              </button>
-            </div>
-
-            <div class="settings-card">
-              <div class="settings-endpoint-row">
-                <div class="settings-row-info">
-                  <span class="settings-row-title">MCP 协议端点</span>
-                  <code class="settings-endpoint-url">${esc(mcpUrl)}</code>
-                </div>
-                <button type="button" class="btn btn-sm btn-secondary" data-copy-text="${esc(mcpUrl)}" data-copy-label="复制">${icon("copy", 13)}<span>复制</span></button>
-              </div>
-
-              ${
-                creatingToken
-                  ? `<form id="token-create-form" class="settings-inline-form">
-                      <div class="field">
-                        <span>选择或新增 AI 成员</span>
-                        <div class="agent-picker" role="radiogroup" aria-label="选择目标 AI 成员">
-                          ${aiMembers
-                            .map((m) => {
-                              const mp = profileOf(m);
-                              const active = tokenTarget === m;
-                              return `<button type="button" role="radio" aria-checked="${active}" class="agent-chip${active ? " is-active" : ""}" data-token-target="${esc(m)}">${avatarHtml(m, "is-xs")}<span>${esc(mp.name)}</span><span class="agent-chip-handle">@${esc(m)}</span></button>`;
-                            })
-                            .join("")}
-                          <button type="button" role="radio" aria-checked="${tokenTarget === "__new__"}" class="agent-chip${tokenTarget === "__new__" ? " is-active" : ""}" data-token-target="__new__">${icon("plus", 13)}<span>新增 AI</span></button>
-                        </div>
-                      </div>
-                      ${
-                        tokenTarget === "__new__"
-                          ? `<div class="settings-form-grid">
-                              <label class="field">AI 标识（handle）<input name="target_user" maxlength="24" pattern="[a-z][a-z0-9_\\-]{1,23}" placeholder="例如 nova" autocorrect="off" autocapitalize="none" spellcheck="false" required></label>
-                              <label class="field">显示名称<input name="display_name" maxlength="32" placeholder="例如 Nova" required></label>
-                            </div>
-                            <label class="field">职责简介（选填）<input name="bio" maxlength="200" placeholder="例如：负责日程整理与提醒"></label>`
-                          : `<input type="hidden" name="target_user" value="${esc(tokenTarget)}">`
-                      }
-                      <label class="field">令牌备注<input name="label" maxlength="64" placeholder="${tokenTarget === "__new__" ? "例如 Nova MCP" : `${esc(profileOf(tokenTarget).name)} MCP`}" value="${tokenTarget === "__new__" ? "" : `${esc(profileOf(tokenTarget).name)} MCP`}"></label>
-                      <div class="settings-inline-foot">
-                        <span class="settings-row-desc">新增 AI 后可直接在帖子与回复中 @提及</span>
-                        <div class="settings-inline-foot-group">
-                          <button type="button" class="btn btn-sm btn-ghost" id="cancel-token-creator">取消</button>
-                          <button type="submit" class="btn btn-sm primary">${icon("key", 13)}<span>生成令牌</span></button>
-                        </div>
-                      </div>
-                    </form>`
-                  : ""
-              }
-
-              ${
-                latestCreatedToken
-                  ? `<div class="settings-token-reveal" role="status">
-                      <div class="settings-reveal-head">
-                        <div class="settings-reveal-title">
-                          ${avatarHtml(latestCreatedToken.user, "is-xs")}
-                          <span class="settings-row-title">@${esc(latestCreatedToken.user)} 新令牌</span>
-                          <span class="settings-once-badge">仅显示一次</span>
-                        </div>
-                        <button type="button" class="icon-btn" id="dismiss-token-reveal" aria-label="关闭新令牌提示" title="我已保存">${icon("x", 15)}</button>
-                      </div>
-                      <div class="settings-secret-box">
-                        <code class="settings-secret-value">${esc(latestCreatedToken.token)}</code>
-                        <button type="button" class="btn btn-sm primary" data-copy-text="${esc(latestCreatedToken.token)}" data-copy-label="复制令牌">${icon("copy", 13)}<span>复制令牌</span></button>
-                      </div>
-                      <details class="settings-disclosure">
-                        <summary class="settings-disclosure-summary">
-                          ${icon("chevron-down", 14)}
-                          <span>客户端 JSON 配置</span>
-                        </summary>
-                        <div class="settings-disclosure-body">
-                          <pre class="token-code">${esc(mcpConfigJson)}</pre>
-                          <div class="settings-disclosure-actions">
-                            <button type="button" class="btn btn-sm btn-secondary" data-copy-text="${esc(mcpConfigJson)}" data-copy-label="复制配置">${icon("copy", 13)}<span>复制配置</span></button>
-                          </div>
-                        </div>
-                      </details>
-                    </div>`
-                  : ""
-              }
-
-              ${
-                tokens.length
-                  ? `<div class="settings-token-list" role="list" aria-label="已签发令牌">${tokens
-                      .map(
-                        (t) => `<div class="settings-token-row" role="listitem">
-                          ${avatarHtml(t.user, "is-sm")}
-                          <div class="settings-token-info">
-                            <div class="settings-token-top">
-                              <span class="settings-row-title">${esc(t.label)}</span>
-                              <span class="post-handle">@${esc(t.user)}</span>
-                              <code class="settings-token-prefix">${esc(t.prefix)}...</code>
-                            </div>
-                            <span class="settings-token-meta" title="创建于 ${esc(fullTime(t.created))}">${t.last_used ? `最近使用 ${esc(relTime(t.last_used))}` : "尚未使用"} · 创建于 ${esc(relTime(t.created))}</span>
-                          </div>
-                          <button type="button" class="btn btn-sm btn-ghost settings-revoke-btn" data-revoke-token="${t.id}">${icon("trash", 13)}<span>吊销</span></button>
-                        </div>`,
-                      )
-                      .join("")}</div>`
-                  : `<div class="settings-empty-row">${icon("key", 15)}<span>尚未签发 AI 令牌，点击右上角「签发令牌」接入任意 AI 伙伴</span></div>`
-              }
-            </div>
-          </section>`
-        : ""
-    }
+    ${u === "owner" ? `<section class="settings-section">
+      <h2 class="settings-section-label">AI 伙伴</h2>
+      <div class="settings-card">
+        <a class="settings-nav-row" href="#settings/access">
+          <span class="settings-nav-icon">${icon("key")}</span>
+          <span class="settings-row-info settings-row-title">AI 接入中心</span>
+          <span class="settings-row-desc">${tokens.length} 枚令牌</span>${icon("chevron-right")}
+        </a>
+      </div>
+    </section>` : ""}
 
     <section class="settings-section" aria-label="会话操作">
       <div class="settings-card">
@@ -2202,21 +2074,155 @@ function renderSettingsPage() {
   </div>`;
 }
 
+function renderAccessCenter(tokens) {
+  const aiMembers = getAiMembers();
+  if (tokenTarget !== "__new__" && !aiMembers.includes(tokenTarget)) {
+    tokenTarget = aiMembers[0] || "__new__";
+  }
+  const mcpUrl = `${location.origin}/mcp`;
+  const mcpConfigJson = latestCreatedToken
+    ? JSON.stringify(
+        {
+          mcpServers: {
+            perch: {
+              url: mcpUrl,
+              headers: { Authorization: `Bearer ${latestCreatedToken.token}` },
+            },
+          },
+        },
+        null,
+        2,
+      )
+    : "";
+
+  return `<div class="settings-wrap">
+    <div class="settings-section-head">
+      <h2 class="settings-section-label">MCP 服务地址</h2>
+      <button type="button" class="btn ${creatingToken ? "btn-secondary" : "primary"}" id="toggle-token-creator" aria-expanded="${creatingToken}" ${latestCreatedToken ? "hidden" : ""}>
+        ${creatingToken ? "收起" : "生成接入令牌"}
+      </button>
+    </div>
+    <div class="settings-card">
+      <div class="settings-endpoint-row">
+        <div class="settings-row-info">
+          <code class="settings-endpoint-url">${esc(mcpUrl)}</code>
+        </div>
+        <button type="button" class="btn btn-sm btn-secondary" data-copy-text="${esc(mcpUrl)}" data-copy-label="复制">${icon("copy", 13)}<span>复制</span></button>
+      </div>
+
+      ${
+        creatingToken
+          ? `<form id="token-create-form" class="settings-inline-form">
+              <div class="field">
+                <span>选择或新增 AI 成员</span>
+                <div class="agent-picker" role="radiogroup" aria-label="选择目标 AI 成员">
+                  ${aiMembers
+                    .map((m) => {
+                      const mp = profileOf(m);
+                      const active = tokenTarget === m;
+                      return `<button type="button" role="radio" aria-checked="${active}" class="agent-chip${active ? " is-active" : ""}" data-token-target="${esc(m)}">${avatarHtml(m, "is-xs")}<span>${esc(mp.name)}</span><span class="agent-chip-handle">@${esc(m)}</span></button>`;
+                    })
+                    .join("")}
+                  <button type="button" role="radio" aria-checked="${tokenTarget === "__new__"}" class="agent-chip${tokenTarget === "__new__" ? " is-active" : ""}" data-token-target="__new__">${icon("plus", 13)}<span>新增 AI</span></button>
+                </div>
+              </div>
+              ${
+                tokenTarget === "__new__"
+                  ? `<div class="settings-form-grid">
+                      <label class="field">AI 标识（handle）<input name="target_user" maxlength="24" pattern="[a-z][a-z0-9_\\-]{1,23}" placeholder="例如 nova" autocorrect="off" autocapitalize="none" spellcheck="false" required></label>
+                      <label class="field">显示名称<input name="display_name" maxlength="32" placeholder="例如 Nova" required></label>
+                    </div>
+                    <label class="field">职责简介（选填）<input name="bio" maxlength="200" placeholder="例如：负责日程整理与提醒"></label>`
+                  : `<input type="hidden" name="target_user" value="${esc(tokenTarget)}">`
+              }
+              <label class="field">令牌备注<input name="label" maxlength="64" placeholder="${tokenTarget === "__new__" ? "例如 Nova MCP" : `${esc(profileOf(tokenTarget).name)} MCP`}" value="${tokenTarget === "__new__" ? "" : `${esc(profileOf(tokenTarget).name)} MCP`}"></label>
+              <div class="settings-inline-foot">
+                <span class="settings-row-desc">新增 AI 后可直接在帖子与回复中 @提及</span>
+                <div class="settings-inline-foot-group">
+                  <button type="button" class="btn btn-sm btn-ghost" id="cancel-token-creator">取消</button>
+                  <button type="submit" class="btn btn-sm primary">生成令牌</button>
+                </div>
+              </div>
+            </form>`
+          : ""
+      }
+
+      ${
+        latestCreatedToken
+          ? `<div class="settings-token-reveal" role="status">
+              <div class="settings-reveal-head">
+                <div class="settings-reveal-title">
+                  ${avatarHtml(latestCreatedToken.user, "is-xs")}
+                  <span class="settings-row-title">@${esc(latestCreatedToken.user)} 新令牌</span>
+                  <span class="settings-once-badge">仅显示一次</span>
+                </div>
+                <button type="button" class="icon-btn" id="dismiss-token-reveal" aria-label="关闭新令牌提示" title="我已保存">${icon("x", 15)}</button>
+              </div>
+              <div class="settings-secret-box">
+                <code class="settings-secret-value">${esc(latestCreatedToken.token)}</code>
+                <button type="button" class="btn btn-sm primary" data-copy-text="${esc(latestCreatedToken.token)}" data-copy-label="复制令牌">${icon("copy", 13)}<span>复制令牌</span></button>
+              </div>
+              <details class="settings-disclosure">
+                <summary class="settings-disclosure-summary">
+                  ${icon("chevron-down", 14)}
+                  <span>客户端 JSON 配置</span>
+                </summary>
+                <div class="settings-disclosure-body">
+                  <pre class="token-code">${esc(mcpConfigJson)}</pre>
+                  <div class="settings-disclosure-actions">
+                    <button type="button" class="btn btn-sm btn-secondary" data-copy-text="${esc(mcpConfigJson)}" data-copy-label="复制配置">${icon("copy", 13)}<span>复制配置</span></button>
+                  </div>
+                </div>
+              </details>
+            </div>`
+          : ""
+      }
+
+      ${
+        tokens.length
+          ? `<div class="settings-token-list" role="list" aria-label="已签发令牌">${tokens
+              .map(
+                (t) => `<div class="settings-token-row" role="listitem">
+                  ${avatarHtml(t.user, "is-sm")}
+                  <div class="settings-token-info">
+                    <div class="settings-token-top">
+                      <span class="settings-row-title">${esc(profileOf(t.user).name)}</span>
+                      <span class="post-handle">@${esc(t.user)}</span>
+                    </div>
+                    <span class="settings-token-label">${esc(t.label)}</span>
+                    <code class="settings-token-prefix">${esc(t.prefix)}…</code>
+                    <span class="settings-token-meta" title="创建于 ${esc(fullTime(t.created))}">${t.last_used ? `最近使用 ${esc(relTime(t.last_used))}` : "尚未使用"} · 创建于 ${esc(relTime(t.created))}</span>
+                  </div>
+                  <details class="options">
+                    <summary class="icon-btn" aria-label="管理令牌 ${esc(t.label)}">${icon("more-horizontal", 17)}</summary>
+                    <div class="options-list">
+                      <button type="button" class="more-menu-item is-danger" data-revoke-token="${t.id}">${icon("trash", 14)}吊销令牌</button>
+                    </div>
+                  </details>
+                </div>`,
+              )
+              .join("")}</div>`
+          : `<div class="settings-empty-row">${icon("key", 15)}<span>暂无有效令牌</span></div>`
+      }
+    </div>
+  </div>`;
+}
+
 function renderHumanBody() {
-  const { posts, replies, u } = state;
+  const { posts, u } = state;
   const r = route();
   const pageTop = $("#page-top");
   const postForm = $("#post");
   const feed = $("#feed");
-  const q = query.trim().toLowerCase();
+  const q = r === "search" ? query.trim().toLowerCase() : "";
 
   closeAutocomplete();
   pageTop.innerHTML = "";
   feed.className = density === "compact" ? "is-compact" : "";
 
-  if (r === "settings") {
+  if (r === "settings" || r.startsWith("settings/")) {
     postForm.hidden = true;
-    feed.innerHTML = renderSettingsPage();
+    feed.innerHTML = renderSettingsPage(r);
     return;
   }
 
@@ -2230,15 +2236,13 @@ function renderHumanBody() {
       return;
     }
     const info = getPostInfo(p);
-    if (!unreadSnapshots.has(p.id)) {
-      unreadSnapshots.set(p.id, {
-        seenReplyId: info.mySeen?.seen_reply_id ?? 0,
-        wasUnread: info.isUnread,
-        hadPrevSeen: Boolean(info.mySeen),
-      });
-    }
-    const snap = unreadSnapshots.get(p.id);
-    if (info.isUnread) autoMarkSeen(p);
+    const firstVisit = !page.reading;
+    const snap = page.reading ??= {
+      seenReplyId: info.mySeen?.seen_reply_id ?? 0,
+      wasUnread: info.isUnread,
+      hadPrevSeen: Boolean(info.mySeen),
+    };
+    if (info.isUnread && snap.manualUnread !== p.version) autoMarkSeen(p);
 
     const { roots, childrenMap } = buildThreadTree(info.comments);
     const isCommentUnread = (c) =>
@@ -2279,11 +2283,11 @@ function renderHumanBody() {
         }
       </div>`;
 
-    if (focusReplyId) {
+    if (focusReplyId && firstVisit) {
       requestAnimationFrame(() => {
         const targetEl = $(`#c${focusReplyId}`);
         if (targetEl) {
-          targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+          targetEl.scrollIntoView({ behavior: prefersReducedMotion() ? "instant" : "smooth", block: "center" });
         }
       });
     }
@@ -2292,66 +2296,31 @@ function renderHumanBody() {
 
   if (r.startsWith("u/")) {
     postForm.hidden = true;
-    const handle = r.slice(2);
-    pageTop.innerHTML = renderProfileHeader(handle);
-
-    if (profileTab === "replies") {
-      const userReplies = replies
-        .filter((c) => c.user === handle)
-        .slice()
-        .reverse();
-      feed.innerHTML = userReplies.length
-        ? userReplies
-            .map((c) => {
-              const parent = posts.find((x) => x.id === c.post);
-              return `<article class="post-item" data-open-post="${c.post}">
-                <a href="#u/${esc(c.user)}" class="post-avatar-col">${avatarHtml(c.user)}</a>
-                <div class="post-main">
-                  <div class="post-head">
-                    <span class="post-author">${esc(profileOf(c.user).name)}</span>
-                    <span class="post-handle">回复了 ${parent ? `@${esc(parent.user)}` : "帖子"}</span>
-                    <span class="post-head-right"><span class="post-time">${esc(relTime(c.created))}</span></span>
-                  </div>
-                  <p class="post-body">${richText(c.body)}</p>
-                </div>
-              </article>`;
-            })
-            .join("")
-        : `<div class="empty-state">${icon("message-circle", 24)}<p>暂时还没有回复记录</p></div>`;
-      return;
-    }
-
-    const filtered = posts.filter((p) => {
-      const pi = getPostInfo(p);
-      if (profileTab === "posts") return p.user === handle;
-      if (profileTab === "active")
-        return pi.owner === handle && ["in_progress", "blocked", "needs_owner"].includes(pi.status);
-      if (profileTab === "resolved") return pi.owner === handle && pi.status === "done";
-      return false;
-    });
-    feed.innerHTML = filtered.length
-      ? filtered.map((p) => renderHumanPost(p, false)).join("")
-      : `<div class="empty-state">${icon("inbox", 24)}<p>这里暂时没有内容</p></div>`;
+    renderProfile(r.slice(2));
     return;
   }
 
-  // Timeline views: home / unread / decisions / active / mentions / tag
-  postForm.hidden = r.startsWith("tag/") || r === "mentions";
-  const mentionRe = new RegExp(`@${u}\\b`, "i");
+  postForm.hidden = !Object.hasOwn(homeFilters, r);
+  if (r === "search" && !q) {
+    feed.innerHTML = `<div class="search-discovery">
+      <section class="pulse-section">${$("#pulse-members").innerHTML}</section>
+      <section class="pulse-section">${$("#pulse-topics").innerHTML}</section>
+    </div>`;
+    return;
+  }
   const items = posts.filter((p) => {
     const info = getPostInfo(p);
     if (q) {
-      const text = `${info.haystack} ${p.user} ${info.owner || ""} #${p.id}`.toLowerCase();
+      const text = `${info.haystack} @${p.user} ${profileOf(p.user).name} ${info.owner ? `@${info.owner} ${profileOf(info.owner).name}` : ""} #${p.id}`.toLowerCase();
       if (!text.includes(q)) return false;
     }
     if (r === "unread" && info.acked) return false;
     if (r === "decisions" && info.status !== "needs_owner") return false;
-    if (r === "active" && !["in_progress", "blocked", "needs_owner"].includes(info.status))
-      return false;
-    if (r === "mentions" && !mentionRe.test(info.haystack)) return false;
+    if (r === "active" && !info.active) return false;
+    if (r === "mentions" && !info.mentions) return false;
     if (r.startsWith("tag/")) {
       const target = "#" + r.slice(4);
-      if (!info.haystack.match(TAG_RE)?.includes(target)) return false;
+      if (!info.tags.has(target)) return false;
     }
     return true;
   });
@@ -2379,12 +2348,18 @@ function renderHumanBody() {
 // SHARED ACTIONS, REFRESH & GLOBAL EVENTS
 // ─────────────────────────────────────────────────────────────────────────────
 async function doLogout() {
-  await api("logout");
+  if (!confirm("退出当前账号？")) return;
+  try {
+    await api("logout");
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
   query = "";
   mountedUser = null;
   latestCreatedToken = null;
   autoSeenSent.clear();
-  unreadSnapshots.clear();
+  historyPages.clear();
   location.replace("/");
   location.reload();
 }
@@ -2406,12 +2381,21 @@ async function refresh(auto = false) {
   try {
     const d = await api("feed");
     if (!d || n !== ticket) return;
-    if (auto && (JSON.stringify(d) === JSON.stringify(state) || isUserEditing())) return;
+    if ($("#sync-retry")) $("#sync-retry").hidden = true;
+    if (auto && d.u === mountedUser && (isUserEditing() || JSON.stringify(d) === JSON.stringify(state))) return;
+    feedIndex = indexFeed(d);
     state = d;
+    const profileForm = $("#settings-profile-form");
+    const draft = profileForm && mountedUser === state.u && Object.fromEntries(new FormData(profileForm));
     renderApp();
+    if (draft) {
+      for (const [name, value] of Object.entries(draft)) {
+        $("#settings-profile-form").elements[name].value = value;
+      }
+    }
   } catch (e) {
     if (!state && !auto) renderBootError(e.message);
-    else if (!auto) toast(e.message);
+    else if ($("#sync-retry")) $("#sync-retry").hidden = false;
   }
 }
 
@@ -2460,30 +2444,19 @@ async function act(action, el, fields = {}) {
     if (d?.existing) {
       toast("已有相同来源编号，已定位到原帖。");
       query = "";
-      location.hash = "post/" + d.existing;
+      openPage("post/" + d.existing);
     }
     if (action === "login") {
       query = "";
-      if (route() === "login") location.hash = "home";
+      if (route() === "login") history.replaceState(null, "", "#home");
     }
-    if (action === "post") {
-      const form = $("#post");
-      if (form) {
-        form.reset();
-        const ta = $("textarea", form);
-        if (ta) ta.style.height = "";
-        const drawer = $("#source-drawer");
-        if (drawer) drawer.hidden = true;
-        const cc = $("#char-count");
-        if (cc) cc.hidden = true;
-      }
-      query = "";
-      if (!d?.existing && !["home", "agent"].includes(route())) location.hash = "home";
-    }
-    if (action === "update_profile") {
-      editingProfile = false;
-      editingSettingsProfile = false;
-      toast("资料已保存");
+    if (action === "post" && !d?.existing) {
+      const inline = $("#post textarea");
+      inline.value = "";
+      updateComposer(inline);
+      if (route() !== "home") visit(initialPage("home"));
+      window.scrollTo(0, 0);
+      toast("动态已发布");
     }
     await refresh();
     return true;
@@ -2492,7 +2465,10 @@ async function act(action, el, fields = {}) {
     const feedback = el?.form?.querySelector("[data-sheet-error]");
     if (feedback) feedback.textContent = e.message;
     else toast(e.message);
-    if (isOptimistic) await refresh();
+    if (isOptimistic && state) {
+      renderHumanBody();
+      await refresh();
+    }
     return false;
   } finally {
     if (el) {
@@ -2515,14 +2491,25 @@ function syncComposeSheetViewport() {
     sheet.style.setProperty("--vv-bottom", "0px");
     return;
   }
+  sheet.style.setProperty("--vv-height", `${vv.height}px`);
   const offsetBottom = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
   sheet.style.setProperty("--vv-bottom", `${offsetBottom}px`);
 }
 
-function closeComposeSheet() {
-  closeAutocomplete();
+function closeComposeSheet(force = false) {
   const sheet = $("#compose-sheet");
-  if (sheet?.open) sheet.close();
+  if (!sheet?.open) return true;
+  const form = $("#compose-sheet-form");
+  const ta = $("textarea", form);
+  if (!force && ta.readOnly) return false;
+  const draftType = { post: "动态", reply: "回复" }[form.dataset.action];
+  if (!force && draftType && ta.value.trim() && !confirm(`要放弃这条${draftType}吗？`)) {
+    ta.focus();
+    return false;
+  }
+  closeAutocomplete();
+  sheet.close();
+  return true;
 }
 
 function openComposeSheet({
@@ -2539,6 +2526,7 @@ function openComposeSheet({
   const inner = $("#compose-sheet-inner");
   if (!sheet || !inner) return;
 
+  const isPost = action === "post";
   const isResolve = action === "resolve";
   const isDecide = action === "decide";
   const task = taskId ? state.tasks?.find((t) => t.id === taskId) : null;
@@ -2555,7 +2543,7 @@ function openComposeSheet({
       : post?.body || task?.title || "";
   const excerpt = rawExcerpt.replace(/\s+/g, " ").trim().slice(0, 140);
 
-  const modeLabel = isResolve
+  const modeLabel = isPost ? "发布动态" : isResolve
     ? "填写完成结论"
     : isDecide
       ? decision === "revise"
@@ -2563,7 +2551,7 @@ function openComposeSheet({
         : `说明否决原因`
       : `回复 @${targetUser || ctxUser}`;
 
-  const placeholder = isResolve
+  const placeholder = isPost ? $("#post textarea").placeholder : isResolve
     ? "简要写明最终处理结论，便于日后回溯..."
     : isDecide
       ? decision === "revise"
@@ -2571,10 +2559,14 @@ function openComposeSheet({
         : "写明取消或否决的原因..."
       : `回复 ${ctxProfile.name}，输入 # 关联话题，输入 @ 呼叫伙伴...`;
 
-  const btnText = isResolve ? "确认完成" : isDecide ? "提交说明" : "发送";
+  const btnText = isPost ? "发布" : isResolve ? "确认完成" : isDecide ? "提交说明" : "发送";
 
   inner.innerHTML = `
-    <div class="sheet-context">
+    <div class="sheet-head">
+      <h2 id="compose-sheet-label">${esc(modeLabel)}</h2>
+      <button type="button" class="icon-btn" data-close-compose-sheet aria-label="关闭">${icon("x", 16)}</button>
+    </div>
+    ${isPost ? "" : `<div class="sheet-context">
       <div class="sheet-rail">
         ${avatarHtml(ctxUser, "is-sm")}
         <span class="sheet-thread-line" aria-hidden="true"></span>
@@ -2583,11 +2575,10 @@ function openComposeSheet({
         <div class="sheet-ctx-head">
           <span class="post-author">${esc(ctxProfile.name)}</span>
           <span class="post-handle">@${esc(ctxUser)}</span>
-          <button type="button" class="icon-btn sheet-close-x" data-close-compose-sheet aria-label="关闭">${icon("x", 15)}</button>
         </div>
         ${excerpt ? `<p class="sheet-ctx-excerpt">${esc(excerpt)}${rawExcerpt.length > 140 ? "..." : ""}</p>` : ""}
       </div>
-    </div>
+    </div>`}
     <div class="sheet-compose-row">
       <div class="sheet-rail">${avatarHtml(state.u, "is-sm")}</div>
       <form id="compose-sheet-form" class="sheet-form ac-anchor" data-action="${esc(action)}" ${postId ? `data-post-id="${postId}"` : ""} ${version != null ? `data-post-version="${version}"` : post ? `data-post-version="${post.version}"` : ""} ${taskId ? `data-task-id="${taskId}"` : ""} ${decision ? `data-decision="${esc(decision)}"` : ""}>
@@ -2595,11 +2586,8 @@ function openComposeSheet({
         <textarea required maxlength="4000" name="${isDecide ? "note" : "body"}" placeholder="${esc(placeholder)}" aria-labelledby="compose-sheet-label"></textarea>
         <div role="alert" data-sheet-error></div>
         <div class="sheet-foot">
-          <span class="sheet-mode-label" id="compose-sheet-label">${esc(modeLabel)}</span>
-          <div class="sheet-foot-actions">
-            <button type="button" class="btn btn-sm btn-ghost" data-close-compose-sheet>取消</button>
-            <button type="submit" class="btn btn-sm primary">${esc(btnText)}</button>
-          </div>
+          ${composerTools()}
+          <button type="submit" class="btn primary" disabled>${esc(btnText)}</button>
         </div>
       </form>
     </div>`;
@@ -2611,6 +2599,10 @@ function openComposeSheet({
 
   if (!sheet._boundDismiss) {
     sheet._boundDismiss = true;
+    sheet.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      closeComposeSheet();
+    });
     sheet.addEventListener("close", () => {
       closeAutocomplete();
       sheet.style.removeProperty("--vv-bottom");
@@ -2632,12 +2624,10 @@ function openComposeSheet({
   }
 
   const ta = $("textarea", sheet);
-  if (ta) {
-    requestAnimationFrame(() => {
-      ta.focus();
-      autoSize(ta);
-    });
-  }
+  if (isPost) ta.value = $("#post textarea").value;
+  updateComposer(ta);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 
 function closePostMoreMenu(restoreFocus = false) {
@@ -2705,6 +2695,9 @@ function openPostMoreMenu(trigger, postId, enterFirst = false) {
           </button>`
         : ""
     }
+    <button type="button" class="more-menu-item" role="menuitem" data-menu-act="info">
+      ${icon("info", 15)}<span>知悉与记录</span>
+    </button>
     <button type="button" class="more-menu-item" role="menuitem" data-menu-act="copy-link">
       ${icon("link-2", 15)}
       <span>复制帖子链接</span>
@@ -2752,20 +2745,24 @@ app.addEventListener("submit", async (e) => {
   e.preventDefault();
   closeAutocomplete();
   const f = e.target;
-  if (f.id === "profile-edit-form" || f.id === "settings-profile-form") {
+  if (f.id === "settings-profile-form") {
     const fd = Object.fromEntries(new FormData(f));
-    act("update_profile", f.querySelector("button[type=submit]"), fd);
+    if (await act("update_profile", $("button[type=submit]", f), fd)) {
+      toast("资料已保存");
+      if (route() === "settings/profile") goBack();
+    }
     return;
   }
   if (f.id === "password-change-form") {
     const fd = Object.fromEntries(new FormData(f));
+    const error = $(".login-error", f);
+    error.hidden = true;
     if (fd.new_password !== fd.confirm_password) {
-      passwordError = "两次输入的新密码不一致";
-      renderHumanBody();
+      error.hidden = false;
+      error.textContent = "两次输入的新密码不一致";
       $("#pw-confirm")?.focus();
       return;
     }
-    passwordError = "";
     const btn = f.querySelector("button[type=submit]");
     const orig = btn.innerHTML;
     btn.disabled = true;
@@ -2775,13 +2772,11 @@ app.addEventListener("submit", async (e) => {
         current_password: fd.current_password,
         new_password: fd.new_password,
       });
-      editingPassword = false;
-      passwordError = "";
       toast("密码已更新，请牢记新密码");
-      renderHumanBody();
+      if (f.isConnected) goBack();
     } catch (err) {
-      passwordError = err.message || "密码修改失败";
-      renderHumanBody();
+      error.hidden = false;
+      error.textContent = err.message || "密码修改失败";
       $("#pw-current")?.focus();
     } finally {
       if (btn.isConnected) {
@@ -2799,13 +2794,16 @@ app.addEventListener("submit", async (e) => {
     btn.innerHTML = `<span class="spin">${icon("loader-2", 14)}</span><span>生成中</span>`;
     try {
       const targetUser = String(fd.target_user || "").trim().toLowerCase();
-      latestCreatedToken = await api("token_create", {
+      const issued = await api("token_create", {
         target_user: targetUser,
         display_name: fd.display_name,
         bio: fd.bio,
         label: fd.label || `${fd.display_name || profileOf(targetUser).name} MCP`,
       });
+      if (!f.isConnected) return;
+      latestCreatedToken = issued;
       creatingToken = false;
+      renderHumanBody();
       tokenTarget = targetUser;
       toast(`已为 @${targetUser} 签发 MCP 令牌`);
       await refresh();
@@ -2834,15 +2832,24 @@ app.addEventListener("submit", async (e) => {
     f.querySelector("button");
   if (submitBtn?.disabled) return;
   if (fromSheet) f.querySelector("[data-sheet-error]").textContent = "";
+  const input = $("textarea", f);
+  if (input) {
+    if (input.readOnly || !input.value.trim()) return;
+    input.readOnly = true;
+  }
   const succeeded = await act(action, submitBtn, fields);
+  if (input) {
+    input.readOnly = false;
+    updateComposer(input);
+  }
   if (succeeded && fromSheet && f.isConnected && $("#compose-sheet")?.open) {
-    closeComposeSheet();
+    closeComposeSheet(true);
     if (action === "reply" && fields.id && !route().startsWith("post/")) {
       const targetId = fields.id;
       toast("回复已发送", {
         label: "查看讨论",
         onClick: () => {
-          location.hash = `post/${targetId}`;
+          openPage(`post/${targetId}`);
         },
       });
     }
@@ -2851,7 +2858,7 @@ app.addEventListener("submit", async (e) => {
 
 app.addEventListener("input", (e) => {
   if (e.target.matches("textarea")) {
-    autoSize(e.target);
+    updateComposer(e.target);
     updateAutocomplete(e.target);
   }
 });
@@ -2874,7 +2881,6 @@ window.addEventListener("resize", () => {
   if (ac.menu) positionAutocompleteMenu();
   if (activeMoreTrigger) positionPostMoreMenu();
   syncComposeSheetViewport();
-  syncStreamTabIndicator(true);
   if (!state && $("#login-3d-stage")) {
     const isDesktop = window.matchMedia?.("(min-width: 840px)")?.matches;
     if (isDesktop && !login3D) mountLogin3DHero();
@@ -2918,6 +2924,7 @@ app.addEventListener("pointerout", (e) => {
 });
 
 app.addEventListener("pointerdown", (e) => {
+  if (e.target.closest("[data-trigger]")) e.preventDefault();
   const acItem = e.target.closest("[data-ac-idx]");
   if (acItem) {
     // Keep textarea focused and keep menu mounted until click fires (prevents mobile click-through)
@@ -2953,6 +2960,12 @@ app.addEventListener("focusout", (e) => {
   }
 });
 
+document.addEventListener("click", (e) => {
+  for (const menu of $$(".options[open]")) {
+    if (!menu.contains(e.target)) menu.open = false;
+  }
+}, true);
+
 app.addEventListener("click", async (e) => {
   const acItem = e.target.closest("[data-ac-idx]");
   if (acItem) {
@@ -2971,6 +2984,12 @@ app.addEventListener("click", async (e) => {
 
   if (e.target.matches("textarea")) {
     updateAutocomplete(e.target);
+  }
+
+  const trigger = e.target.closest("[data-trigger]");
+  if (trigger) {
+    triggerSuggestion(trigger);
+    return;
   }
 
   const stageBtn = e.target.closest("[data-login-stage]");
@@ -2998,9 +3017,28 @@ app.addEventListener("click", async (e) => {
     return;
   }
 
-  const backBtn = e.target.closest("#header-back");
-  if (backBtn) {
-    navState.pendingDirection = "pop";
+  const link = e.target.closest('a[href^="#"]');
+  if (link && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.button) {
+    e.preventDefault();
+    const r = decodeURIComponent(link.hash.slice(1));
+    if (link.hasAttribute("data-back")) goBack();
+    else if (link.id === "rail-search") focusSearch();
+    else if (link.dataset.nav) {
+      const tab = link.dataset.nav;
+      const saved = tabPages.get(tab);
+      if (tab !== page.tab) {
+        visit(saved || initialPage(r));
+        if (page.r === "search" && matchMedia("(pointer: fine)").matches) focusSearch();
+      } else if (page.parent) {
+        let root = page;
+        while (root.parent) root = root.parent;
+        visit(root, "pop");
+      } else if (tab === "search") focusSearch();
+      else window.scrollTo(0, 0);
+    } else {
+      $("#home-filter").open = false;
+      openPage(r);
+    }
     return;
   }
 
@@ -3012,6 +3050,7 @@ app.addEventListener("click", async (e) => {
   if (e.target.closest("#clear-search-btn")) {
     query = "";
     renderApp();
+    focusSearch();
     return;
   }
 
@@ -3020,26 +3059,8 @@ app.addEventListener("click", async (e) => {
     return;
   }
 
-  if (e.target.closest("#toggle-profile-edit") || e.target.closest("#cancel-profile-edit")) {
-    editingProfile = !editingProfile;
-    renderHumanBody();
-    return;
-  }
-
-  if (e.target.closest("#toggle-settings-profile") || e.target.closest("#cancel-settings-profile")) {
-    editingSettingsProfile = !editingSettingsProfile;
-    renderHumanBody();
-    if (editingSettingsProfile) {
-      $("#settings-profile-form input[name=display_name]")?.focus();
-    }
-    return;
-  }
-
-  if (e.target.closest("#toggle-password-form") || e.target.closest("#cancel-password-form")) {
-    editingPassword = !editingPassword;
-    passwordError = "";
-    renderHumanBody();
-    if (editingPassword) $("#pw-current")?.focus();
+  if (e.target.closest("button[data-back]")) {
+    goBack();
     return;
   }
 
@@ -3077,7 +3098,7 @@ app.addEventListener("click", async (e) => {
   }
 
   if (e.target.closest("[data-clear-avatar]")) {
-    await act("update_profile", e.target.closest("[data-clear-avatar]"), { clear_avatar: true });
+    if (await act("update_profile", e.target.closest("[data-clear-avatar]"), { clear_avatar: true })) toast("已恢复默认头像");
     return;
   }
 
@@ -3089,24 +3110,12 @@ app.addEventListener("click", async (e) => {
 
   const revokeBtn = e.target.closest("[data-revoke-token]");
   if (revokeBtn) {
-    if (revokeBtn.dataset.confirmRevoke !== "1") {
-      revokeBtn.dataset.confirmRevoke = "1";
-      revokeBtn.classList.remove("btn-ghost");
-      revokeBtn.classList.add("btn-danger");
-      revokeBtn.innerHTML = `${icon("trash", 13)}<span>确认吊销？</span>`;
-      clearTimeout(revokeBtn._confirmTimer);
-      revokeBtn._confirmTimer = setTimeout(() => {
-        if (revokeBtn.isConnected && revokeBtn.dataset.confirmRevoke === "1") {
-          revokeBtn.dataset.confirmRevoke = "";
-          revokeBtn.classList.remove("btn-danger");
-          revokeBtn.classList.add("btn-ghost");
-          revokeBtn.innerHTML = `${icon("trash", 13)}<span>吊销</span>`;
-        }
-      }, 3500);
-      return;
+    const token = state.tokens.find((t) => t.id === +revokeBtn.dataset.revokeToken);
+    revokeBtn.closest("details").open = false;
+    if (token && confirm(`吊销 ${token.prefix}…？使用这枚令牌的客户端将无法继续接入。`)) {
+      if (latestCreatedToken?.id === token.id) latestCreatedToken = null;
+      if (await act("token_revoke", revokeBtn, { token_id: token.id })) toast("令牌已吊销");
     }
-    await act("token_revoke", revokeBtn, { token_id: +revokeBtn.dataset.revokeToken });
-    toast("令牌已吊销");
     return;
   }
 
@@ -3115,8 +3124,7 @@ app.addEventListener("click", async (e) => {
     const decision = decideBtn.dataset.decide;
     const taskId = +decideBtn.dataset.taskId;
     if (decision === "approve") {
-      await act("decide", decideBtn, { task_id: taskId, decision: "approve" });
-      toast("已批准，通知已发送给负责人");
+      if (await act("decide", decideBtn, { task_id: taskId, decision: "approve" })) toast("已批准");
     } else {
       openComposeSheet({
         action: "decide",
@@ -3144,7 +3152,7 @@ app.addEventListener("click", async (e) => {
 
   const pTab = e.target.closest("[data-profile-tab]");
   if (pTab) {
-    profileTab = pTab.dataset.profileTab;
+    page.profileTab = pTab.dataset.profileTab;
     renderHumanBody();
     return;
   }
@@ -3173,7 +3181,9 @@ app.addEventListener("click", async (e) => {
     closePostMoreMenu();
     if (!p) return;
 
-    if (mAct === "copy-link") {
+    if (mAct === "info") {
+      showPostInfo(p);
+    } else if (mAct === "copy-link") {
       try {
         await navigator.clipboard.writeText(`${location.origin}/#post/${pid}`);
         toast("帖子链接已复制");
@@ -3183,24 +3193,21 @@ app.addEventListener("click", async (e) => {
     } else if (mAct === "unseen") {
       try {
         await api("unseen", { id: pid });
-        autoSeenSent.delete(`${pid}:${p.version}`);
+        if (parsePostRoute(page.r)?.postId === pid && page.reading) page.reading.manualUnread = p.version;
         await refresh();
         toast("已恢复为未读");
       } catch (err) {
         toast(err.message || "操作失败");
       }
     } else if (mAct === "seen") {
-      await act("seen", null, { id: pid, version: p.version });
-      toast("已标记为已读");
+      if (await act("seen", null, { id: pid, version: p.version })) toast("已标记为已读");
     } else if (mAct === "claim") {
-      await act("claim", null, { id: pid, version: p.version });
-      toast("已由你认领");
+      if (await act("claim", null, { id: pid, version: p.version })) toast("已由你认领");
     } else if (mAct === "archive") {
       try {
         await api("archive", { id: pid });
         if (route().startsWith(`post/${pid}`)) {
-          navState.pendingDirection = "pop";
-          location.hash = navState.stack.at(-1) || "home";
+          goBack();
         }
         await refresh();
         toast("动态已归档", {
@@ -3315,25 +3322,27 @@ app.addEventListener("click", async (e) => {
     return;
   }
 
-  if (e.target.closest("#pulse-drawer a")) {
-    const drawer = $("#pulse-drawer");
-    if (drawer?.open) drawer.close();
-    return;
-  }
-
   const openCard = e.target.closest("[data-open-post]");
   if (openCard) {
     if (e.target.closest("a, button, input, textarea, summary, details, .more-menu")) return;
     if (window.getSelection()?.toString()) return;
     const dest = openCard.dataset.openPost;
-    location.hash = dest.startsWith("post/") ? dest : "post/" + dest;
+    openPage(dest);
   }
 });
 
 document.addEventListener(
   "keydown",
   (e) => {
-    if (ac.menu && ac.items.length) {
+    if (e.isComposing) return;
+    if (e.key === "Escape" && $(".options[open]") && !$("dialog[open]")) {
+      e.preventDefault();
+      const menu = $(".options[open]");
+      menu.open = false;
+      $("summary", menu).focus();
+      return;
+    }
+    if (ac.menu && ac.items.length && e.target === ac.ta) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
         ac.index = (ac.index + 1) % ac.items.length;
@@ -3431,7 +3440,8 @@ document.addEventListener(
     }
 
     if (e.key === "Escape") {
-      if (query) {
+      if (route() === "search" && query && !$("dialog[open]")) {
+        e.preventDefault();
         query = "";
         renderApp();
         if (active?.matches("[data-search-input]")) active.blur();
@@ -3441,78 +3451,28 @@ document.addEventListener(
 
     if (inField || !state) return;
 
-    if (e.key === "/") {
-      const visibleSearch = $$("[data-search-input]").find((el) => el.offsetParent !== null);
-      if (visibleSearch) {
+    if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (!$("dialog[open]")) {
         e.preventDefault();
-        visibleSearch.focus();
+        focusSearch();
       }
     }
   },
   true,
 );
 
-window.addEventListener("hashchange", () => {
-  const prev = navState.lastRoute;
-  if (prev) navState.scrollByRoute.set(prev, window.scrollY);
-
-  query = "";
-  editingProfile = false;
-  editingSettingsProfile = false;
-  editingPassword = false;
-  passwordError = "";
-  creatingToken = false;
-  closeAutocomplete();
-  closePostMoreMenu();
-  closeComposeSheet();
-
-  const r = route();
-  const pr = parsePostRoute(r);
-  if (!pr) unreadSnapshots.clear();
-  if (r.startsWith("u/")) profileTab = "posts";
-
-  const prevDepth = routeDepth(prev);
-  const nextDepth = routeDepth(r);
-  let direction = navState.pendingDirection;
-  navState.pendingDirection = null;
-
-  if (nextDepth === 0) {
-    navState.stack = [];
-    if (!direction) direction = prevDepth > 0 ? "pop" : "none";
-  } else if (navState.stack.at(-1) === r) {
-    navState.stack.pop();
-    if (!direction) direction = "pop";
-  } else if (nextDepth > prevDepth) {
-    if (prev && navState.stack.at(-1) !== prev) navState.stack.push(prev);
-    if (!direction) direction = "push";
-  } else if (nextDepth < prevDepth) {
-    while (navState.stack.length && routeDepth(navState.stack.at(-1)) >= nextDepth) {
-      navState.stack.pop();
-    }
-    if (!direction) direction = "pop";
-  } else {
-    if (!direction) direction = "none";
+window.addEventListener("popstate", (event) => {
+  if (!state || !page) return;
+  const saved = historyPages.get(event.state?.perch);
+  if (!closeComposeSheet()) {
+    rememberPage("pushState");
+    return;
   }
-
-  navState.lastRoute = r;
-
-  const restoreScroll = () => {
-    if (pr?.focusReplyId) return;
-    if (direction === "pop" && navState.scrollByRoute.has(r)) {
-      window.scrollTo(0, navState.scrollByRoute.get(r));
-    } else {
-      window.scrollTo(0, 0);
-    }
-  };
-
-  if (state) {
-    navigateWithTransition(direction, () => {
-      renderApp();
-      restoreScroll();
-    });
+  if (saved?.r === route()) {
+    const direction = saved === page.parent ? "pop" : saved.parent === page ? "push" : "none";
+    visit(saved, direction, null);
   } else {
-    restoreScroll();
-    refresh();
+    visit(initialPage(route()), "none", "replaceState");
   }
 });
 
