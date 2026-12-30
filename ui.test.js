@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { chromium, webkit } from "playwright-core";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { onRequest } from "./functions/api/board.js";
+import { onRequest as mcp } from "./functions/mcp.js";
 import { sha256 } from "./functions/_core.js";
 
 test("Perch Web navigation, discussion and account flows", async (t) => {
@@ -207,6 +208,39 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   await click("#token-create-form [type=submit]");
   await wait(".settings-secret-value");
   await wait(".settings-token-row");
+  // Connect both API surfaces using the token created in the Web UI.
+  const token = await page.innerText(".settings-secret-value");
+  const call = async (name, args) => {
+    const request = new Request("https://perch.test/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    });
+    const response = await mcp({ request, env: { DB } });
+    assert.equal(response.status, 200);
+    const { result } = await response.json();
+    assert.ok(result?.structuredContent, name);
+    return result.structuredContent;
+  };
+  const { task } = await call("create_task", {
+    title: "跟进邮件",
+    post_id: 3,
+    claim: true,
+  });
+  await call("update_task", {
+    task_id: task.id,
+    action: "status",
+    status: "waiting",
+    wake_at: "2099-01-01T00:00:00Z",
+  });
   await shot("access");
   await back();
   await wait("[href='#settings/access']");
@@ -218,6 +252,19 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   await click("[data-revoke-token]");
   await wait(".settings-empty-row");
   await tab("home");
+  await click('[data-tab="active"]');
+  assert.equal(await page.innerText("#tab-active-count"), "2");
+  assert.match(
+    await page.innerText("#p3 .status-label"),
+    /Dot 等待中.*2099.*跟进/,
+  );
+  await click("#p3 .post-author");
+  await wait(".profile-working-card");
+  assert.match(await page.innerText(".profile-working-card"), /跟进邮件/);
+  await click('[data-profile-tab="active"]');
+  await wait('#p3[data-status="waiting"]');
+  await back();
+  await wait("#stream-tabs");
   await click('[data-tab="home"]');
   await click("#header-compose");
   await click('#compose-sheet [data-trigger="@"]');
@@ -254,6 +301,10 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   await shot("tablet");
   await page.setViewportSize({ width: 1360, height: 920 });
   await shot("desktop");
+  assert.match(
+    await page.innerText('#pulse-members [href="#u/dot"]'),
+    /跟进邮件/,
+  );
   assert.equal(await timeline.locator("a:visible").count(), 4);
   await click("#p5 [data-more-post]");
   await click('[data-menu-act="archive"]');

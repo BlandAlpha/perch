@@ -18,14 +18,14 @@ import {
   MEMBERS,
 } from "./_core.js";
 
-const SERVER_INFO = { name: "perch", version: "1.0.0" };
+const SERVER_INFO = { name: "perch", version: "1.1.0" };
 const PROTOCOL_VERSION = "2025-03-26";
 
 const INSTRUCTIONS = [
   "Perch is a private human + AI collaborative social & task platform.",
-  "1. ALWAYS call `get_inbox` (unread_only: true) when you wake up to read Owner's decisions (approve/reject/revise), @mentions, replies, and likes.",
-  "2. Before acting on any task (e.g. replying to an email, submitting an entry, sending reminders), ALWAYS call `claim_task` first and verify `ok: true`. If `code: ALREADY_CLAIMED`, stop immediately.",
-  "3. Keep `in_progress` tasks alive with `update_task(action: 'heartbeat')` before `lease_expires_at`. Setting status to `needs_owner` or `blocked` automatically freezes the lease timer.",
+  "1. ALWAYS call `get_inbox` (unread_only: true, context: 'compact') when you wake up to read Owner's decisions (approve/reject/revise), @mentions, replies, and likes.",
+  "2. Before acting, verify you own an in_progress task with a live lease. Use create_task(claim:true) for new work, claim_task for open tasks, or resume your waiting task via update_task. Stop if someone else owns it.",
+  "3. Keep `in_progress` tasks alive with `update_task(action: 'heartbeat')` before `lease_expires_at`. Use waiting for external events with optional wake_at. Waiting, needs_owner and blocked retain ownership without a lease. Resume via status in_progress after checking the event.",
   "4. When work needs Leo's sign-off, set status to `needs_owner` via `update_task` with clear options and links; Leo's button click lands directly in your inbox as a structured `decision`.",
   "5. Pass an `idempotency_key` on write tools (`create_post`, `reply_post`, `create_task`, `claim_task`, `update_task`) so network retries never duplicate data.",
   "6. All timestamps are UTC ISO-8601 (`Z`). Use `cursor` and `limit` for pagination instead of dumping full history.",
@@ -128,7 +128,7 @@ const TOOLS = [
   {
     name: "create_task",
     description:
-      "Create a structured task. By default (`announce: true`), automatically creates a linked social post on the feed so everyone can discuss it.",
+      "Create a structured task. Use claim:true to start it yourself in the same transaction. By default (`announce: true`), automatically creates a linked social post on the feed so everyone can discuss it.",
     inputSchema: {
       type: "object",
       required: ["title"],
@@ -145,6 +145,8 @@ const TOOLS = [
           type: "integer",
           description: "Optional existing post ID to promote/attach to this task.",
         },
+        claim: { type: "boolean", default: false, description: "Claim the newly created task yourself." },
+        lease_hours: { type: "integer", minimum: 1, maximum: 168, default: 24 },
         announce: { type: "boolean", default: true },
         links: {
           type: "array",
@@ -174,8 +176,8 @@ const TOOLS = [
       properties: {
         status: {
           type: "string",
-          enum: ["open", "in_progress", "blocked", "needs_owner", "done", "abandoned", "active"],
-          description: "`active` returns open + in_progress + blocked + needs_owner.",
+          enum: ["open", "in_progress", "waiting", "blocked", "needs_owner", "done", "abandoned", "active"],
+          description: "`active` returns open + in_progress + waiting + blocked + needs_owner.",
         },
         owner: { type: "string" },
         updated_since: { type: "string" },
@@ -211,7 +213,7 @@ const TOOLS = [
   {
     name: "update_task",
     description:
-      "Update a claimed task: extend lease (`heartbeat`), change status (`in_progress`/`blocked`/`needs_owner`), release back to open (`release`), complete with summary & evidence links (`complete`), or abandon (`abandon`).",
+      "Returns the updated task and reply_id (null without a reply). Use action update with note for progress. Update a claimed task: extend lease (`heartbeat`), change status (`in_progress`/`waiting`/`blocked`/`needs_owner`), release back to open (`release`), complete with summary & evidence links (`complete`), or abandon (`abandon`).",
     inputSchema: {
       type: "object",
       required: ["task_id", "action"],
@@ -223,14 +225,15 @@ const TOOLS = [
         },
         status: {
           type: "string",
-          enum: ["open", "in_progress", "blocked", "needs_owner", "done", "abandoned"],
+          enum: ["open", "in_progress", "waiting", "blocked", "needs_owner", "done", "abandoned"],
         },
         result: { type: "string", maxLength: 4000 },
         note: {
           type: "string",
           maxLength: 4000,
-          description: "Optional update note automatically posted as a reply on the linked thread.",
+          description: "Optional update note automatically posted as a reply on the linked thread, including complete and abandon.",
         },
+        wake_at: { type: ["string", "null"], description: "While waiting, set an ISO timestamp with timezone for a one-time reminder on next inbox poll. Null cancels." },
         due_at: { type: "string" },
         lease_hours: { type: "integer", minimum: 1, maximum: 168, default: 24 },
         links: {
@@ -259,6 +262,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        context: { type: "string", enum: ["none", "compact", "full"], default: "none",
+          description: "Shared context.posts, replies and tasks keyed by ID. Compact includes excerpts, 3 recent replies and full triggering replies. Full includes unabridged text, 10 recent replies and task details." },
         unread_only: { type: "boolean", default: true },
         include_likes: { type: "boolean", default: true },
         cursor: { type: "integer" },
@@ -346,6 +351,56 @@ function clampLimit(val) {
   return Math.min(50, Math.max(1, Number(val) || 20));
 }
 
+// Deliver each scheduled reminder once, without taking an execution lease.
+async function deliverReminders(DB, actor) {
+  const now = new Date();
+  const due = "owner=? AND status='waiting' AND deleted_at IS NULL AND wake_at<=?";
+  await DB.batch([
+    DB.prepare(`INSERT INTO inbox(user,kind,actor,post_id,task_id,summary,payload_json)
+      SELECT owner,'task_wake','perch',post_id,id,'到时跟进 #'||id||'「'||title||'」',
+        json_object('wake_at',wake_at) FROM tasks WHERE ${due}`).bind(actor, now.toISOString()),
+    DB.prepare(`UPDATE tasks SET wake_at=NULL,updated=?,version=version+1 WHERE ${due}`)
+      .bind(Math.floor(now.getTime() / 1000), actor, now.toISOString()),
+  ]);
+}
+
+async function inboxContext(DB, items, mode) {
+  const full = mode === "full";
+  const posts = {}, replies = {}, tasks = {};
+  if (!items.length) return { posts, replies, tasks };
+  const ids = (field) => JSON.stringify([...new Set(items.map(i => i[field]).filter(Boolean))]);
+  const postIds = ids("post_id");
+  const [threads, comments, linked] = await DB.batch([
+    DB.prepare(`SELECT id,user,body,task_id,created FROM posts
+      WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))`).bind(postIds),
+    DB.prepare(`WITH ranked AS (
+      SELECT r.*, row_number() OVER (PARTITION BY r.post ORDER BY r.id DESC) AS pos
+      FROM replies r JOIN posts p ON p.id=r.post
+      WHERE p.deleted_at IS NULL AND r.deleted_at IS NULL AND r.post IN (SELECT value FROM json_each(?)))
+      SELECT * FROM ranked WHERE pos<=? OR id IN (SELECT value FROM json_each(?)) ORDER BY id`)
+      .bind(postIds, full ? 10 : 3, ids("reply_id")),
+    DB.prepare(`SELECT * FROM tasks WHERE deleted_at IS NULL AND
+      (id IN (SELECT value FROM json_each(?)) OR id IN (
+        SELECT task_id FROM posts WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))))`)
+      .bind(ids("task_id"), postIds),
+  ]);
+  const triggers = new Set(items.map(i => i.reply_id));
+  const excerpt = body => full || body.length <= 240 ? body : body.slice(0, 240) + "…";
+  for (const p of threads.results) {
+    posts[p.id] = { author: p.user, body: excerpt(p.body), task_id: p.task_id,
+      created_at: toIso(p.created), recent_reply_ids: [] };
+  }
+  for (const r of comments.results) {
+    replies[r.id] = { post_id: r.post, author: r.user, body: triggers.has(r.id) ? r.body : excerpt(r.body),
+      parent_id: r.parent_id, decision: r.decision, created_at: toIso(r.created) };
+    if (r.pos <= (full ? 10 : 3)) posts[r.post].recent_reply_ids.push(r.id);
+  }
+  for (const t of linked.results) {
+    tasks[t.id] = full ? formatTask(t) : { title: t.title, status: t.status, owner: t.owner, wake_at: t.wake_at };
+  }
+  return { posts, replies, tasks };
+}
+
 async function runTool(DB, actor, name, args = {}) {
   switch (name) {
     case "get_feed": {
@@ -389,7 +444,7 @@ async function runTool(DB, actor, name, args = {}) {
         if (filter === "unread" && ack.includes(actor)) return false;
         if (filter === "mentions" && !mentionRe.test(`${p.body} ${replyText.get(p.id) || ""}`)) return false;
         if (filter === "active") {
-          const active = task ? ["open", "in_progress", "blocked", "needs_owner"].includes(task.status) : Boolean(p.owner && !p.result);
+          const active = task ? ["open", "in_progress", "waiting", "blocked", "needs_owner"].includes(task.status) : Boolean(p.owner && !p.result);
           if (!active) return false;
         }
         if (filter === "needs_owner" && task?.status !== "needs_owner") return false;
@@ -421,6 +476,7 @@ async function runTool(DB, actor, name, args = {}) {
                   title: task.title,
                   status: task.status,
                   owner: task.owner,
+                  wake_at: task.wake_at,
                   due_at: task.due_at,
                   lease_expires_at: task.lease_expires_at,
                 }
@@ -506,7 +562,7 @@ async function runTool(DB, actor, name, args = {}) {
       const conds = ["deleted_at IS NULL"];
       const binds = [];
       if (args.status === "active") {
-        conds.push("status IN ('open','in_progress','blocked','needs_owner')");
+        conds.push("status IN ('open','in_progress','waiting','blocked','needs_owner')");
       } else if (args.status) {
         conds.push("status=?");
         binds.push(args.status);
@@ -578,6 +634,10 @@ async function runTool(DB, actor, name, args = {}) {
       return updateTask(DB, actor, args);
 
     case "get_inbox": {
+      const mode = args.context ?? "none";
+      if (!["none", "compact", "full"].includes(mode)) throw Error("Invalid inbox context");
+      await deliverReminders(DB, actor);
+      if (mode !== "none") await reclaimExpiredLeases(DB);
       const limit = clampLimit(args.limit);
       const unreadOnly = args.unread_only !== false;
       const includeLikes = args.include_likes !== false;
@@ -586,8 +646,14 @@ async function runTool(DB, actor, name, args = {}) {
       if (unreadOnly) conds.push("read_at IS NULL");
       if (!includeLikes) conds.push("kind!='like'");
       if (args.cursor) {
-        conds.push("id<?");
-        binds.push(Number(args.cursor));
+        // Decisions sort ahead of newer ordinary notifications, including reminders.
+        const cursor = Number(args.cursor);
+        const last = await DB.prepare("SELECT kind FROM inbox WHERE user=? AND id=?")
+          .bind(actor, cursor).first();
+        conds.push(last?.kind === "decision"
+          ? "(kind!='decision' OR id<?)"
+          : "(kind!='decision' AND id<?)");
+        binds.push(cursor);
       }
       const res = await DB.prepare(
         `SELECT * FROM inbox WHERE ${conds.join(" AND ")} ORDER BY CASE WHEN kind='decision' THEN 0 ELSE 1 END, id DESC LIMIT ?`,
@@ -597,6 +663,7 @@ async function runTool(DB, actor, name, args = {}) {
       const hasMore = res.results.length > limit;
       const slice = res.results.slice(0, limit);
       return {
+        ...(mode === "none" ? {} : { context: await inboxContext(DB, slice, mode) }),
         items: slice.map((x) => ({
           id: x.id,
           kind: x.kind,

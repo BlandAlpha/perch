@@ -10,6 +10,7 @@ export const MAX_AVATAR_BYTES = 262144; // 256 KB
 export const VALID_TASK_STATUSES = new Set([
   "open",
   "in_progress",
+  "waiting",
   "blocked",
   "needs_owner",
   "done",
@@ -118,7 +119,7 @@ export async function ensureSchema(DB) {
   const stmts = [
     "CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY,display_name TEXT,role TEXT,bio TEXT,avatar_b64 TEXT,avatar_mime TEXT,updated INTEGER DEFAULT(unixepoch()))",
     "CREATE TABLE IF NOT EXISTS api_tokens(id INTEGER PRIMARY KEY,token_hash TEXT UNIQUE NOT NULL,user TEXT NOT NULL,label TEXT NOT NULL,prefix TEXT NOT NULL,created INTEGER DEFAULT(unixepoch()),last_used INTEGER,revoked_at INTEGER)",
-    "CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT DEFAULT '',status TEXT NOT NULL DEFAULT 'open',owner TEXT,claimed_at INTEGER,lease_expires_at INTEGER,due_at TEXT,result TEXT,links_json TEXT DEFAULT '[]',source TEXT UNIQUE,post_id INTEGER,created_by TEXT NOT NULL,created INTEGER DEFAULT(unixepoch()),updated INTEGER DEFAULT(unixepoch()),version INTEGER DEFAULT 1,deleted_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT DEFAULT '',status TEXT NOT NULL DEFAULT 'open',owner TEXT,claimed_at INTEGER,lease_expires_at INTEGER,due_at TEXT,wake_at TEXT,creation_key TEXT,result TEXT,links_json TEXT DEFAULT '[]',source TEXT UNIQUE,post_id INTEGER,created_by TEXT NOT NULL,created INTEGER DEFAULT(unixepoch()),updated INTEGER DEFAULT(unixepoch()),version INTEGER DEFAULT 1,deleted_at INTEGER)",
     "CREATE TABLE IF NOT EXISTS likes(post INTEGER REFERENCES posts(id),user TEXT,created INTEGER DEFAULT(unixepoch()),PRIMARY KEY(post,user))",
     "CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY,user TEXT NOT NULL,kind TEXT NOT NULL,actor TEXT NOT NULL,post_id INTEGER,reply_id INTEGER,task_id INTEGER,summary TEXT NOT NULL,payload_json TEXT DEFAULT '{}',created INTEGER DEFAULT(unixepoch()),read_at INTEGER)",
     "CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY,actor TEXT NOT NULL,action TEXT NOT NULL,target_type TEXT NOT NULL,target_id INTEGER,payload_json TEXT DEFAULT '{}',created INTEGER DEFAULT(unixepoch()))",
@@ -129,9 +130,17 @@ export async function ensureSchema(DB) {
   const ensureCol = async (table, col, def) => {
     const info = await DB.prepare(`PRAGMA table_info(${table})`).all();
     if (!info.results.some((c) => c.name === col)) {
-      await DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run();
+      try {
+        await DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`).run();
+      } catch (error) {
+        // Another cold start may have applied the same migration.
+        if (!error.message.includes(`duplicate column name: ${col}`)) throw error;
+      }
     }
   };
+  await ensureCol("tasks", "creation_key", "TEXT");
+  await ensureCol("tasks", "wake_at", "TEXT");
+  await DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS task_creation_key ON tasks(creation_key)").run();
   await ensureCol("posts", "task_id", "INTEGER");
   await ensureCol("posts", "links_json", "TEXT DEFAULT '[]'");
   await ensureCol("posts", "deleted_at", "INTEGER");
@@ -254,6 +263,7 @@ export function formatTask(t) {
     owner: t.owner || null,
     claimed_at: toIso(t.claimed_at),
     lease_expires_at: toIso(t.lease_expires_at),
+    wake_at: t.wake_at || null,
     due_at: t.due_at || null,
     result: t.result || null,
     links: safeJsonParse(t.links_json, []),
@@ -579,81 +589,73 @@ export async function createTask(DB, actor, opts = {}) {
 
   if (!title) throw Object.assign(Error("任务标题不能为空"), { status: 400 });
 
+  if (opts.claim !== undefined && typeof opts.claim !== "boolean")
+    throw Object.assign(Error("claim 必须为布尔值"), { status: 400 });
+  const claim = opts.claim === true;
+  const hours = opts.lease_hours ?? 24;
+  if (!Number.isInteger(hours) || hours < 1 || hours > 168)
+    throw Object.assign(Error("lease_hours 必须为 1 至 168 的整数"), { status: 400 });
+  const postId = opts.post_id == null || opts.post_id === "" ? null : Number(opts.post_id);
+  if (postId !== null && (!Number.isSafeInteger(postId) || postId <= 0))
+    throw Object.assign(Error("无效的 post_id"), { status: 400 });
+
   return withIdempotency(DB, actor, "create_task", opts.idempotency_key, async () => {
     const ts = nowSec();
-    const existingPostId =
-      opts.post_id != null && opts.post_id !== "" ? Number(opts.post_id) : null;
-
-    const inserted = await DB.prepare(
-      "INSERT INTO tasks(title,description,status,due_at,links_json,source,post_id,created_by,created,updated,version) VALUES(?,?,'open',?,?,?,?,?,?,?,1) ON CONFLICT(source) DO NOTHING RETURNING *",
-    )
-      .bind(
-        title,
-        description,
-        dueAt,
-        JSON.stringify(links),
-        source,
-        existingPostId,
-        actor,
-        ts,
-        ts,
-      )
-      .first();
-
-    if (!inserted) {
-      const existing = await DB.prepare("SELECT * FROM tasks WHERE source=?")
-        .bind(source)
-        .first();
-      return { task: formatTask(existing), deduplicated: true };
-    }
-
-    let postId = existingPostId;
+    // A unique key ties every statement to this insert, even across concurrent retries.
+    const key = opts.idempotency_key
+      ? await sha256(JSON.stringify([actor, String(opts.idempotency_key).trim().slice(0, 128)]))
+      : crypto.randomUUID();
+    const json = JSON.stringify(links);
+    const q = (sql, ...args) => DB.prepare(sql).bind(...args);
+    const batch = [
+      q(`INSERT INTO tasks(title,description,status,owner,claimed_at,lease_expires_at,due_at,
+           links_json,source,post_id,created_by,created,updated,creation_key)
+         SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+         WHERE ? IS NULL OR EXISTS (
+           SELECT 1 FROM posts WHERE id=? AND deleted_at IS NULL AND task_id IS NULL
+           AND result IS NULL AND (owner IS NULL OR owner=?))`,
+        title, description, claim ? "in_progress" : "open", claim ? actor : null,
+        claim ? ts : null, claim ? ts + hours * 3600 : null, dueAt, json, source,
+        postId, actor, ts, ts, key, postId, postId, claim ? actor : null),
+    ];
     if (postId) {
-      await DB.prepare(
-        "UPDATE posts SET task_id=?,updated=?,version=version+1 WHERE id=?",
-      )
-        .bind(inserted.id, ts, postId)
-        .run();
+      batch.push(q(`UPDATE posts SET task_id=t.id,owner=t.owner,updated=?,version=posts.version+1
+        FROM tasks t WHERE t.creation_key=? AND posts.id=t.post_id`, ts, key));
     } else if (announce) {
-      const postBody = description ? `${title}\n\n${description}` : title;
-      const pRow = await DB.prepare(
-        "INSERT INTO posts(user,body,source,task_id,links_json,created,updated,version) VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(source) DO NOTHING RETURNING id",
-      )
-        .bind(actor, postBody, source, inserted.id, JSON.stringify(links), ts, ts)
-        .first();
-      if (pRow) {
-        postId = pRow.id;
-        await DB.batch([
-          DB.prepare("UPDATE tasks SET post_id=? WHERE id=?").bind(
-            postId,
-            inserted.id,
-          ),
-          DB.prepare(
-            "INSERT OR REPLACE INTO seen(post,user,version,seen_at,seen_reply_id) VALUES(?,?,1,unixepoch(),0)",
-          ).bind(postId, actor),
-        ]);
-        for (const target of extractMentions(postBody)) {
-          await pushInbox(DB, {
-            user: target,
-            kind: "mention",
-            actor,
-            post_id: postId,
-            task_id: inserted.id,
-            summary: `@${actor} 创建了任务 #${inserted.id}「${title}」并提到了你`,
-          });
-        }
+      const body = description ? `${title}\n\n${description}` : title;
+      batch.push(
+        q(`INSERT INTO posts(user,body,source,task_id,owner,links_json,created,updated)
+           SELECT created_by,?,source,id,owner,links_json,created,updated FROM tasks WHERE creation_key=?`, body, key),
+        q(`UPDATE tasks SET post_id=(SELECT id FROM posts WHERE task_id=tasks.id)
+           WHERE creation_key=?`, key),
+        q(`INSERT INTO seen(post,user,version,seen_at,seen_reply_id)
+           SELECT post_id,created_by,1,created,0 FROM tasks WHERE creation_key=?`, key),
+      );
+      for (const target of extractMentions(body)) {
+        if (target === actor) continue;
+        batch.push(q(`INSERT INTO inbox(user,kind,actor,post_id,task_id,summary)
+          SELECT ?,'mention',created_by,post_id,id,'@'||created_by||' 创建了任务 #'||id||'「'||title||'」并提到了你'
+          FROM tasks WHERE creation_key=?`, target, key));
       }
     }
-
-    await logAudit(DB, actor, "task_create", "task", inserted.id, {
-      title,
-      source,
-      post_id: postId,
-    });
-    const fresh = await DB.prepare("SELECT * FROM tasks WHERE id=?")
-      .bind(inserted.id)
-      .first();
-    return { task: formatTask(fresh), post_id: postId };
+    for (const action of claim ? ["task_create", "task_claim"] : ["task_create"]) {
+      batch.push(q(`INSERT INTO audit_log(actor,action,target_type,target_id,payload_json)
+        SELECT created_by,?,'task',id,json_object('title',title,'source',source,'post_id',post_id,
+          'lease_expires_at',lease_expires_at) FROM tasks WHERE creation_key=?`, action, key));
+    }
+    batch.push(q("SELECT * FROM tasks WHERE creation_key=?", key));
+    let row;
+    try {
+      row = (await DB.batch(batch)).at(-1).results[0];
+    } catch (error) {
+      // A conflicting source must never claim or relink the existing task.
+      const prior = await q(`SELECT * FROM tasks WHERE creation_key=? OR source=?
+        ORDER BY creation_key=? DESC LIMIT 1`, key, source, key).first();
+      if (!prior) throw error;
+      return { task: formatTask(prior), post_id: prior.post_id, deduplicated: true };
+    }
+    if (!row) throw Object.assign(Error("帖子不存在、已关联或已被认领"), { status: 409 });
+    return { task: formatTask(row), post_id: row.post_id };
   });
 }
 
@@ -747,11 +749,7 @@ export async function updateTask(DB, actor, opts = {}) {
   const action = String(opts.action || "update");
   const isOwnerOrAdmin = cur.owner === actor || actor === "owner";
 
-  if (
-    ["heartbeat", "release", "complete", "abandon", "status"].includes(action) &&
-    cur.owner &&
-    !isOwnerOrAdmin
-  ) {
+  if (cur.owner && !isOwnerOrAdmin) {
     throw Object.assign(Error(`仅当前负责人 @${cur.owner} 或 Owner 可执行此操作`), {
       status: 403,
     });
@@ -809,7 +807,7 @@ export async function updateTask(DB, actor, opts = {}) {
         nextOwner = cur.owner || actor;
         nextClaimedAt = cur.claimed_at || ts;
         nextLease = ts + Math.round(leaseHours * 3600);
-      } else if (target === "blocked" || target === "needs_owner") {
+      } else if (target === "waiting" || target === "blocked" || target === "needs_owner") {
         // Freeze lease while waiting on external reply or Leo's decision!
         nextOwner = cur.owner || actor;
         nextLease = null;
@@ -825,8 +823,21 @@ export async function updateTask(DB, actor, opts = {}) {
       }
     }
 
-    await DB.prepare(
-      "UPDATE tasks SET status=?,owner=?,claimed_at=?,lease_expires_at=?,due_at=?,result=?,links_json=?,updated=?,version=version+1 WHERE id=?",
+    const note = String(opts.note ?? "").trim();
+    if (note.length > 4000) throw Object.assign(Error("note 超过 4000 字"), { status: 400 });
+    let wake = nextStatus === "waiting" ? cur.wake_at : null;
+    if (opts.wake_at !== undefined) {
+      const value = opts.wake_at;
+      if (value !== null && (nextStatus !== "waiting" || typeof value !== "string" ||
+          !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(value) ||
+          !Number.isFinite(Date.parse(value)))) {
+        throw Object.assign(Error("wake_at 仅适用于 waiting，请提供含时区的 ISO 时间"), { status: 400 });
+      }
+      wake = value === null ? null : new Date(value).toISOString();
+    }
+
+    const updated = await DB.prepare(
+      "UPDATE tasks SET status=?,owner=?,claimed_at=?,lease_expires_at=?,due_at=?,result=?,links_json=?,wake_at=?,updated=?,version=version+1 WHERE id=? AND version=? AND deleted_at IS NULL",
     )
       .bind(
         nextStatus,
@@ -836,10 +847,13 @@ export async function updateTask(DB, actor, opts = {}) {
         nextDue,
         nextResult,
         JSON.stringify(nextLinks),
+        wake,
         ts,
         taskId,
+        cur.version,
       )
       .run();
+    if (!updated.meta.changes) throw Object.assign(Error("任务已变化，请重试"), { status: 409 });
 
     // Sync linked post state
     if (cur.post_id) {
@@ -878,10 +892,11 @@ export async function updateTask(DB, actor, opts = {}) {
     }
 
     // Optional progress note posted as reply on linked post
-    if (opts.note && cur.post_id && action !== "complete" && action !== "abandon") {
-      await createReply(DB, actor, {
+    let reply = null;
+    if (note && cur.post_id) {
+      reply = await createReply(DB, actor, {
         post_id: cur.post_id,
-        body: String(opts.note),
+        body: note,
       });
     }
 
@@ -895,7 +910,7 @@ export async function updateTask(DB, actor, opts = {}) {
     const fresh = await DB.prepare("SELECT * FROM tasks WHERE id=?")
       .bind(taskId)
       .first();
-    return { ok: true, task: formatTask(fresh) };
+    return { ok: true, task: formatTask(fresh), reply_id: reply?.id ?? null };
   });
 }
 
@@ -931,7 +946,7 @@ export async function decideTask(DB, actor, opts = {}) {
   const nextResult = decision === "reject" ? note : cur.result;
 
   await DB.prepare(
-    "UPDATE tasks SET status=?,lease_expires_at=?,result=?,updated=?,version=version+1 WHERE id=?",
+    "UPDATE tasks SET wake_at=NULL,status=?,lease_expires_at=?,result=?,updated=?,version=version+1 WHERE id=?",
   )
     .bind(targetStatus, nextLease, nextResult, ts, taskId)
     .run();
