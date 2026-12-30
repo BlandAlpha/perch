@@ -820,43 +820,57 @@
     color: var(--ink-primary);
   }
 
-  .stream-tools {
+  .tabs {
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    flex: 1;
+    max-width: 368px;
+    height: 100%;
+    margin-left: -12px;
+  }
+
+  .tabs a {
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
+    font-size: var(--text-md);
+    font-weight: 500;
+    white-space: nowrap;
+    color: var(--ink-tertiary);
   }
 
-  .stream-tools:not(:has(> :not([hidden]))) {
-    display: none;
-  }
-
-  .stream-tools .icon-btn {
-    position: relative;
+  .tabs [aria-current] {
     color: var(--ink-primary);
-    width: 40px;
-    height: 40px;
+    font-weight: 600;
   }
 
-  .stream-tools .icon-btn svg {
+  .tabs::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    width: 25%;
+    height: 2px;
+    background: var(--accent-cobalt);
+    transform: translateX(calc(var(--selected-tab, 0) * 100%)) scaleX(0.6);
+    transition: transform 180ms var(--ease-out);
+  }
+
+  #header-compose {
+    flex: 0 0 40px;
+    height: 40px;
+    color: var(--ink-primary);
+  }
+
+  #header-compose svg {
     width: 19px;
     height: 19px;
   }
 
-  .stream-tools .filtered summary, .options[open] summary {
+  .options[open] summary {
     color: var(--accent-cobalt);
     background: var(--accent-cobalt-bg);
-  }
-
-  #filter-count {
-    position: absolute;
-    right: -2px;
-    top: 0;
-    min-width: 16px;
-    padding: 0 4px;
-    border-radius: var(--radius-full);
-    background: var(--accent-cobalt);
-    color: var(--ink-inverse);
-    font: 600 10px/16px var(--font-mono);
   }
 
   .options {
@@ -886,16 +900,7 @@
     box-shadow: 0 8px 24px #10192812;
   }
 
-  .options-list [aria-current="false"] svg {
-    visibility: hidden;
-  }
-
-  .options-list [aria-current="true"] {
-    font-weight: 600;
-    background: var(--bg-subtle);
-  }
-
-  .options-list .tab-count, #rail-search kbd {
+  #rail-search kbd {
     margin-left: auto;
   }
 
@@ -971,7 +976,20 @@
       padding-top: env(safe-area-inset-top, 0px);
     }
 
-    .stream-tools .icon-btn, .options-list .more-menu-item, #header-back {
+    .stream-header:has(.tabs:not([hidden])) {
+      padding-inline: var(--sp-2);
+      gap: var(--sp-1);
+    }
+
+    .tabs {
+      margin-left: 0;
+    }
+
+    .tabs a {
+      gap: 3px;
+    }
+
+    #header-compose, .options-list .more-menu-item, #header-back {
       min-height: 44px;
     }
 
@@ -3787,6 +3805,7 @@
 @layer utilities {
   @media (hover: hover) and (pointer: fine) {
     .nav-link:hover:not(.active),
+    .tabs a:hover:not([aria-current]),
     .nav-account-link:hover,
     .compose-tool:hover:not([aria-pressed="true"]),
     .profile-tab:hover:not(.is-active),
@@ -3902,6 +3921,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .tabs::after,
     .ac-menu,
     .more-menu {
       transition: none;

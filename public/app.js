@@ -40,7 +40,7 @@ const ac = {
   pickTimer: null,
 };
 
-const homeFilters = { home: "全部", unread: "未读", decisions: "待决策", active: "进行中" };
+const homeTabs = { home: "全部", unread: "未读", decisions: "待决策", active: "进行中" };
 const tabPages = new Map();
 const historyPages = new Map();
 let page = null;
@@ -100,7 +100,6 @@ const TAG_RE = /#([\p{L}\p{N}_-]+)/gu;
 // Unified Phosphor Icons — Bold weight (viewBox 0 0 256 256, fill currentColor, zero Unicode symbols)
 const PHOSPHOR = {
   "info": '<path d="M108,84a16,16,0,1,1,16,16A16,16,0,0,1,108,84Zm128,44A108,108,0,1,1,128,20,108.12,108.12,0,0,1,236,128Zm-24,0a84,84,0,1,0-84,84A84.09,84.09,0,0,0,212,128Zm-72,36.68V132a20,20,0,0,0-20-20,12,12,0,0,0-4,23.32V168a20,20,0,0,0,20,20,12,12,0,0,0,4-23.32Z"/>',
-  "funnel-simple": '<path d="M204,136a12,12,0,0,1-12,12H64a12,12,0,0,1,0-24H192A12,12,0,0,1,204,136Zm28-60H24a12,12,0,0,0,0,24H232a12,12,0,0,0,0-24Zm-80,96H104a12,12,0,0,0,0,24h48a12,12,0,0,0,0-24Z"/>',
   home: '<path d="M222.14,105.85l-80-80a20,20,0,0,0-28.28,0l-80,80A19.86,19.86,0,0,0,28,120v96a12,12,0,0,0,12,12h64a12,12,0,0,0,12-12V164h24v52a12,12,0,0,0,12,12h64a12,12,0,0,0,12-12V120A19.86,19.86,0,0,0,222.14,105.85ZM204,204H164V152a12,12,0,0,0-12-12H104a12,12,0,0,0-12,12v52H52V121.65l76-76,76,76Z"/>',
   inbox: '<path d="M208,28H48A20,20,0,0,0,28,48V208a20,20,0,0,0,20,20H208a20,20,0,0,0,20-20V48A20,20,0,0,0,208,28Zm-4,24v92H179.31a19.86,19.86,0,0,0-14.14,5.86L147,168H109L90.83,149.86A19.86,19.86,0,0,0,76.69,144H52V52ZM52,204V168H75l18.14,18.14A19.86,19.86,0,0,0,107.31,192h41.38a19.86,19.86,0,0,0,14.14-5.86L181,168h23v36Z"/>',
   at: '<path d="M128,20a108,108,0,0,0,0,216c22.27,0,45.69-6.73,62.64-18a12,12,0,1,0-13.29-20c-13,8.63-31.89,14-49.35,14a84,84,0,1,1,84-84c0,9.29-1.67,17.08-4.69,21.95-2.64,4.24-6,6.05-11.31,6.05s-8.67-1.81-11.31-6.05c-3-4.87-4.69-12.66-4.69-21.95V88a12,12,0,0,0-23.49-3.46,52,52,0,1,0,8.86,79.57C172.3,174.3,182.81,180,196,180c24.67,0,40-19.92,40-52A108.12,108.12,0,0,0,128,20Zm0,136a28,28,0,1,1,28-28A28,28,0,0,1,128,156Z"/>',
@@ -1149,17 +1148,12 @@ function mountHumanShell(u) {
         <a href="#home" class="icon-btn" id="header-back" data-back aria-label="返回">${icon("arrow-left", 18)}</a>
         <h1 id="view-title"></h1>
         <label class="search-box" id="search-field" hidden>${icon("search", 16)}<input type="search" data-search-input placeholder="搜索动态、成员或 #话题" aria-label="搜索动态"></label>
-        <div class="stream-tools">
-          <details id="home-filter" class="options">
-            <summary class="icon-btn" aria-label="筛选动态" title="筛选动态">${icon("funnel-simple", 20)}<span id="filter-count" hidden></span></summary>
-            <nav class="options-list" aria-label="筛选动态">
-              ${Object.entries(homeFilters).map(([key, label]) =>
-                `<a class="more-menu-item" href="#${key}" data-filter="${key}">${icon("check", 14)}${label}<span class="tab-count" id="tab-${key}-count" hidden></span></a>`
-              ).join("")}
-            </nav>
-          </details>
-          <button class="icon-btn" id="header-compose" aria-label="发帖" title="发帖">${icon("pen", 19)}</button>
-        </div>
+        <nav class="tabs" id="stream-tabs" aria-label="首页动态">
+          ${Object.entries(homeTabs).map(([key, label]) =>
+            `<a href="#${key}" data-tab="${key}">${label}${key === "home" ? "" : `<span class="tab-count" id="tab-${key}-count" hidden></span>`}</a>`
+          ).join("")}
+        </nav>
+        <button class="icon-btn" id="header-compose" aria-label="发帖" title="发帖">${icon("pen", 19)}</button>
       </header>
 
       <button type="button" id="sync-retry" hidden>同步失败，点此重试</button>
@@ -1368,12 +1362,10 @@ function updateHumanCounters() {
   let mentionUnread = 0;
   let decisionsCount = 0;
   let activeCount = 0;
-  let attention = 0;
 
   for (const p of posts) {
     const info = getPostInfo(p);
     if (info.isUnread) unreadCount++;
-    if (info.isUnread || info.status === "needs_owner") attention++;
     if (info.isUnread && info.mentions) mentionUnread++;
     if (info.status === "needs_owner") decisionsCount++;
     if (info.active) activeCount++;
@@ -1406,13 +1398,9 @@ function updateHumanCounters() {
     const el = $(id);
     if (el) {
       el.hidden = !count;
-      el.textContent = String(count);
+      el.textContent = count > 99 ? "99+" : String(count);
     }
   };
-  const badge = $("#filter-count");
-  badge.hidden = !attention || route() !== "home";
-  badge.textContent = attention > 99 ? "99+" : String(attention);
-  $("#home-filter summary").setAttribute("aria-label", `筛选动态，${homeFilters[route()] || "全部"}${badge.hidden ? "" : `，${attention} 条提醒`}`);
   setTabCount("#tab-unread-count", unreadCount);
   setTabCount("#tab-decisions-count", decisionsCount);
   setTabCount("#tab-active-count", activeCount);
@@ -1420,7 +1408,7 @@ function updateHumanCounters() {
 
 function routeLabel(r) {
   if (r === "home") return "首页";
-  if (Object.hasOwn(homeFilters, r)) return homeFilters[r];
+  if (Object.hasOwn(homeTabs, r)) return homeTabs[r];
   if (r === "mentions") return "提到我";
   if (r === "search") return "搜索";
   if (r === "settings") return "设置";
@@ -1442,7 +1430,7 @@ function initialPage(r) {
     const parent = initialPage(r === "settings" ? `u/${state.u}` : "settings");
     return { r, tab: "profile", parent };
   }
-  if (Object.hasOwn(homeFilters, r)) return { r, tab: "home" };
+  if (Object.hasOwn(homeTabs, r)) return { r, tab: "home" };
   return { r, tab: "home", parent: initialPage("home") };
 }
 
@@ -1475,7 +1463,7 @@ function visit(next, direction = "none", method = "pushState") {
 
 function openPage(r) {
   if (r === page.r) return;
-  if (Object.hasOwn(homeFilters, r) || r === "search" || r === "mentions") {
+  if (Object.hasOwn(homeTabs, r) || r === "search" || r === "mentions") {
     visit(initialPage(r));
     return;
   }
@@ -1548,7 +1536,7 @@ function renderHuman() {
   const compAv = $("#composer-avatar");
   if (compAv) compAv.innerHTML = avatarHtml(u);
 
-  const isHomeSlice = Object.hasOwn(homeFilters, r);
+  const isHomeSlice = Object.hasOwn(homeTabs, r);
   const isProfile = r.startsWith("u/");
   $$("[data-nav]").forEach((el) => {
     const active = el.dataset.nav === page.tab;
@@ -1566,11 +1554,18 @@ function renderHuman() {
   }
   $("#stream-header").classList.toggle("profile-header", isProfile);
   $("#stream-header").hidden = isProfile && !page.parent;
-  $("#view-title").hidden = isProfile || r === "search";
+  $("#view-title").hidden = isHomeSlice || isProfile || r === "search";
   $("#view-title").textContent = routeLabel(r);
-  $("#home-filter").hidden = !isHomeSlice;
-  $("#home-filter").classList.toggle("filtered", r !== "home");
-  $$("[data-filter]").forEach((a) => a.setAttribute("aria-current", a.dataset.filter === r ? "true" : "false"));
+  const tabs = $("#stream-tabs");
+  tabs.hidden = !isHomeSlice;
+  if (isHomeSlice) {
+    $$("[data-tab]", tabs).forEach((link, index) => {
+      if (link.dataset.tab === r) {
+        link.setAttribute("aria-current", "page");
+        tabs.style.setProperty("--selected-tab", index);
+      } else link.removeAttribute("aria-current");
+    });
+  }
   $("#header-compose").hidden = !isHomeSlice && r !== "mentions";
   $("#search-field").hidden = r !== "search";
   $("#rail-search").hidden = r === "search";
@@ -2300,7 +2295,7 @@ function renderHumanBody() {
     return;
   }
 
-  postForm.hidden = !Object.hasOwn(homeFilters, r);
+  postForm.hidden = !Object.hasOwn(homeTabs, r);
   if (r === "search" && !q) {
     feed.innerHTML = `<div class="search-discovery">
       <section class="pulse-section">${$("#pulse-members").innerHTML}</section>
@@ -3035,10 +3030,7 @@ app.addEventListener("click", async (e) => {
         visit(root, "pop");
       } else if (tab === "search") focusSearch();
       else window.scrollTo(0, 0);
-    } else {
-      $("#home-filter").open = false;
-      openPage(r);
-    }
+    } else openPage(r);
     return;
   }
 

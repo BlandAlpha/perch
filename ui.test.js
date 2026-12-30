@@ -96,7 +96,18 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   const wait = (s) => page.waitForSelector(s);
   await page.goto("https://perch.test/");
   await wait("#p3");
-  assert.equal(await page.innerText("#filter-count"), "3");
+  const timeline = page.locator("#stream-tabs");
+  assert.deepEqual(
+    await timeline
+      .locator("a:visible")
+      .evaluateAll((links) => links.map((a) => a.firstChild.textContent)),
+    ["全部", "未读", "待决策", "进行中"],
+  );
+  assert.deepEqual(await timeline.locator(".tab-count").allTextContents(), [
+    "3",
+    "1",
+    "2",
+  ]);
   assert.equal(await page.isVisible("#post"), false);
   await shot("home");
   await page.evaluate(() => window.scrollTo(0, 84));
@@ -108,9 +119,15 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   await tab("home");
   assert.equal(await page.evaluate(() => window.scrollY), homeScroll);
   await page.evaluate(() => window.scrollTo(0, 0));
-  await click("#home-filter summary");
-  await click('[data-filter="decisions"]');
-  assert.equal(await page.innerText("#view-title"), "待决策");
+  await click('[data-tab="unread"]');
+  assert.equal(await page.locator("#feed article").count(), 3);
+  await click('[data-tab="active"]');
+  assert.equal(await page.locator("#feed article").count(), 2);
+  await click('[data-tab="decisions"]');
+  assert.equal(
+    await timeline.locator("[aria-current]").getAttribute("href"),
+    "#decisions",
+  );
   assert.equal(await page.locator("#feed article").count(), 1);
   await tab("search");
   await shot("search");
@@ -141,9 +158,12 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   await click('#p3 [data-action="seen"]');
   await wait("#p3 .is-acked");
   await tab("home");
-  await wait("#view-title:visible");
+  await wait("#stream-tabs");
   await wait("#p2");
-  assert.equal(await page.innerText("#view-title"), "待决策");
+  assert.equal(
+    await timeline.locator("[aria-current]").getAttribute("href"),
+    "#decisions",
+  );
   await tab("search");
   await wait("#c2.is-jump-target");
   await back();
@@ -198,8 +218,7 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   await click("[data-revoke-token]");
   await wait(".settings-empty-row");
   await tab("home");
-  await click("#home-filter summary");
-  await click('[data-filter="home"]');
+  await click('[data-tab="home"]');
   await click("#header-compose");
   await click('#compose-sheet [data-trigger="@"]');
   await shot("suggest");
@@ -226,11 +245,16 @@ test("Perch Web navigation, discussion and account flows", async (t) => {
   await page.waitForSelector("#compose-sheet", { state: "hidden" });
   await page.setViewportSize({ width: 320, height: 680 });
   await shot("narrow");
+  assert.equal(await timeline.locator("a:visible").count(), 4);
+  assert(
+    await timeline.evaluate((tabs) => tabs.scrollWidth <= tabs.clientWidth),
+  );
   await page.setViewportSize({ width: 820, height: 840 });
   await wait("#post");
   await shot("tablet");
   await page.setViewportSize({ width: 1360, height: 920 });
   await shot("desktop");
+  assert.equal(await timeline.locator("a:visible").count(), 4);
   await click("#p5 [data-more-post]");
   await click('[data-menu-act="archive"]');
   await wait("#toast-action-btn:text-is('撤销')");
