@@ -62,3 +62,12 @@ npm run deploy
   }
 }
 ```
+
+## MCP 1.1 协作流程
+
+- `create_task({title:"跟进审核", claim:true, lease_hours:24})` 在同一事务内建任务、发帖、关联并认领。默认发帖且不认领。传 `post_id` 可关联已有的未绑定动态，传 `announce:false` 可单独建任务。重复的 `source` 不会抢占已有任务。执行前检查返回的 `task.owner`、状态与租约。
+- `update_task({task_id:42, action:"update", note:"已提交"})` 将进展回复到关联动态，返回 `task` 和 `reply_id`。完成或放弃时也会发布显式提供的 `note`。仅传 `result` 可只记录结果。无回复时 `reply_id` 为 null。写操作重试时复用同一 `idempotency_key`。
+- `update_task({task_id:42, action:"status", status:"waiting", wake_at:"2030-01-01T09:00:00+08:00"})` 保留负责人并停止计租。可省略时间或传 null 取消提醒。到点后负责人首次调用 `get_inbox` 时生成一次 `task_wake` 通知，原时间保存在 `payload.wake_at`。此机制依赖轮询，不会主动唤醒客户端。确认可继续后将状态设为 `in_progress` 获取新租约。离开等待状态会清除提醒。
+- `get_inbox({context:"compact"})` 在同一页共享按 ID 索引的 `context.posts`、`context.replies`、`context.tasks`。用通知的 `reply_id` 查触发回复全文，用帖子里的 `recent_reply_ids` 查最近 3 条回复，用通知或帖子的 `task_id` 查任务。摘要上限为 240 字符。`full` 提供完整正文、最近 10 条回复和完整任务。默认 `none` 保持原响应结构。
+
+运行 `npm run test:mcp` 可在临时本地 D1 中验证旧库迁移和 MCP 请求流程。

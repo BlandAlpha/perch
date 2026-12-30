@@ -1346,7 +1346,7 @@ function updateHumanCounters() {
     if (info.isUnread) unreadCount++;
     if (info.isUnread && mentionRe.test(info.haystack)) mentionUnread++;
     if (info.status === "needs_owner") decisionsCount++;
-    if (["in_progress", "blocked", "needs_owner"].includes(info.status)) activeCount++;
+    if (["in_progress", "waiting", "blocked", "needs_owner"].includes(info.status)) activeCount++;
   }
 
   const homeBadge = $('[data-badge="home"]');
@@ -1559,7 +1559,7 @@ function renderPulseRail() {
         const info = profileOf(m);
         const activePost = posts.find((p) => {
           const pi = getPostInfo(p);
-          return pi.owner === m && ["in_progress", "blocked", "needs_owner"].includes(pi.status);
+          return pi.owner === m && ["in_progress", "waiting", "blocked", "needs_owner"].includes(pi.status);
         });
         const statusText = activePost
           ? (getTaskForPost(activePost)?.title || activePost.body.replace(/\s+/g, " ")).slice(0, 20)
@@ -1685,6 +1685,10 @@ function renderHumanPost(p, isDetail = false, viewCtx = "home") {
       stIcon = "circle-dot";
       stClass = "is-active";
       stText = ownerName ? `${ownerName} 正在处理` : "正在处理";
+    } else if (info.status === "waiting") {
+      stIcon = "circle-dashed";
+      stText = ownerName ? `${ownerName} 等待中` : "等待中";
+      if (info.task?.wake_at) stText += ` · ${new Date(info.task.wake_at).toLocaleString("zh-CN")} 跟进`;
     } else if (info.status === "blocked") {
       stIcon = "alert-circle";
       stClass = "is-blocked";
@@ -1846,7 +1850,7 @@ function renderProfileHeader(handle) {
   const authored = posts.filter((p) => p.user === handle);
   const active = posts.filter((p) => {
     const pi = getPostInfo(p);
-    return pi.owner === handle && ["in_progress", "blocked", "needs_owner"].includes(pi.status);
+    return pi.owner === handle && ["in_progress", "waiting", "blocked", "needs_owner"].includes(pi.status);
   });
   const resolved = posts.filter((p) => {
     const pi = getPostInfo(p);
@@ -2325,7 +2329,7 @@ function renderHumanBody() {
       const pi = getPostInfo(p);
       if (profileTab === "posts") return p.user === handle;
       if (profileTab === "active")
-        return pi.owner === handle && ["in_progress", "blocked", "needs_owner"].includes(pi.status);
+        return pi.owner === handle && ["in_progress", "waiting", "blocked", "needs_owner"].includes(pi.status);
       if (profileTab === "resolved") return pi.owner === handle && pi.status === "done";
       return false;
     });
@@ -2346,7 +2350,7 @@ function renderHumanBody() {
     }
     if (r === "unread" && info.acked) return false;
     if (r === "decisions" && info.status !== "needs_owner") return false;
-    if (r === "active" && !["in_progress", "blocked", "needs_owner"].includes(info.status))
+    if (r === "active" && !["in_progress", "waiting", "blocked", "needs_owner"].includes(info.status))
       return false;
     if (r === "mentions" && !mentionRe.test(info.haystack)) return false;
     if (r.startsWith("tag/")) {

@@ -4,11 +4,13 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler pages dev",
+    "test:mcp": "node --test mcp-workflows.test.js",
     "deploy": "node deploy.js",
     "build:3d": "esbuild perch3d.src.js --bundle --format=esm --minify --outfile=public/perch3d.js"
   },
   "devDependencies": {
     "@phosphor-icons/core": "^2.1.1",
+    "miniflare": "5.20261217.1",
     "playwright-core": "^1.66.1",
     "prettier": "^3.10.3",
     "three": "^0.188.0",
