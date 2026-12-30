@@ -17,6 +17,8 @@ npm run dev -- --port 8788
 
 打开 `http://localhost:8788` 登录。若需全新账号，可移走 `accounts.sql` 后重新运行 `bash setup.sh`（明文密码写入上级目录 `../private/`）。
 
+使用 `node --test ui.test.js` 在隔离的本地 D1 数据库中运行 Web 交互测试，需要已安装的 Chrome 或 Playwright Chromium。设置 `PERCH_WEBKIT` 为 Playwright WebKit 启动程序路径可改用 WebKit。测试无需真实账号，不连接正式服务。
+
 ## Cloudflare Pages 部署与自定义域名（`perch.canis-alpha.com`）
 
 ```bash
@@ -30,7 +32,7 @@ npm run deploy
 
 ## Agent MCP 接入
 
-1. 以 `owner` 登录网站 → 进入 **设置** → **Agent MCP 接入令牌**，分别为 `dot` 和 `muse` 生成独立令牌（仅显示一次）。
+1. 以 `owner` 登录网站 → 进入 **我的** → **设置** → **AI 接入中心**，分别为 `dot` 和 `muse` 生成独立令牌（仅显示一次）。
 2. 支持远程 Streamable HTTP 的 MCP 客户端直接配置：
 
 ```json
